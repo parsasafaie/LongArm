@@ -1,9 +1,10 @@
 /**
  * core_bridge.js — Main controller in each chat tab.
  *
- * The extension NEVER writes instructions into a conversation. The rules live in a Project / Skill the
+ * The extension writes nothing into a conversation on its own. The rules live in a Project / Skill the
  * user installed once (`instructions/`), and the AI asks for the tools at run time with the bridge's own `list_tools`
- * call. What this controller does:
+ * call. The panel's Instruction / Reminder buttons are the one exception, and only on a user click.
+ * What this controller does:
  *
  *   1. Detects the platform (adapter) and asks the background for the active MCPs.
  *   2. Shows the floating panel: the state of each MCP and its permission (allow / ask / deny).
@@ -51,17 +52,19 @@
   WMB.contentBuild = BUILD;
   if (WMB.started) return;
   const adapter = WMB.findAdapter(location.hostname);
-  if (!adapter) return;
+  if (!adapter) {
+    WMB.log?.('error', `no adapter matched ${location.hostname}: the bridge did not start`);
+    return;
+  }
   WMB.started = true;
 
   const MAX_BAD_SERVER = 2;           // recovery notices for wrong server names before going quiet
   // Every wait and window lives in shared/constants.js (content_scripts/constants.js carries it into the page):
-  // `tool` is longer than the background's own deadline on purpose, and the repeat window is what makes an
-  // identical call answer from the previous result instead of running twice.
+  // `tool` is longer than the background's own deadline on purpose, and the repeat window is the interval in
+  // which an identical call is answered by policy (see call_registry.js) instead of running twice.
   const { tool: TOOL_TIMEOUT_MS, deliver: DELIVER_TIMEOUT_MS, queue: QUEUE_BUDGET_MS, heartbeat: HEARTBEAT_MS } = WMB.defaults.timeouts;
-  const { max: MAX_REPEATS } = WMB.defaults.repeat;
-  // The ONE semantic repeat-guard: an identical call is answered with the previous result instead of running
-  // again (a repeat can repeat a side effect). A real user send and a permission change clear it — see
+  // The ONE semantic repeat-guard: an identical call is answered by the policy in call_registry.js instead of
+  // running again (a repeat can repeat a side effect). A real user send and a permission change clear it — see
   // refresh() and noteUserSend.
   const registry = new WMB.CallRegistry();
   // A refusal has TWO truthful forms: before execution (deny / Reject — nothing ran) and mid-flight
@@ -123,7 +126,48 @@
       await send(id ? { type: 'SET_PERMISSION', id, permission } : { type: 'SET_ALL_PERMISSIONS', permission });
       await refresh();
     },
+    onSendInstruction: () => sendProtocolText(WMB.instructionsText(), 'Instructions'),
+    onSendReminder: () => sendProtocolText(WMB.reminderText(), 'Reminder'),
   });
+  // The first line of every downloadable log: which build got this far, on which site.
+  WMB.log?.('info', `LongArm ${WMB.VERSION} started · adapter ${adapter.name} · ${location.hostname}${location.pathname}`);
+
+  /**
+   * Types one of the protocol texts into the chat, only on the user's explicit click (the pill's Instruction /
+   * Reminder buttons). The click starts a live turn, so the AI's reply may carry calls even before any streaming
+   * indicator is seen: the adapter is told the turn began, and the repeat window is cleared like a real send.
+   */
+  let sendingProtocol = false;
+  async function sendProtocolText(text, label) {
+    if (typeof text !== 'string' || !text.trim()) {
+      widget.log('err', `${label} text is unavailable: reload the page (F5).`);
+      return;
+    }
+    if (sendingProtocol) {
+      WMB.log?.('warn', `${label}: a send is already in flight, the click was ignored`);
+      return; // a second click while the chat is still taking the first: never type it twice
+    }
+    sendingProtocol = true;
+    WMB.log?.('info', `${label}: clicked (${text.length} chars) on ${adapter.name}`);
+    adapter.markActivity({ trustedSend: false }); // no composer/staged bookkeeping: this is not the user's draft
+    widget.log('ok', `Sending ${label.toLowerCase()} to ${adapter.name}…`);
+    let sent;
+    try {
+      sent = await adapter.sendMessage(text, { autoSend: true, append: false });
+    } catch (err) {
+      sent = { ok: false, error: err?.message ?? String(err) };
+    } finally {
+      sendingProtocol = false;
+    }
+    if (!sent?.ok) {
+      WMB.log?.('error', `${label}: send FAILED — ${sent?.error ?? 'unknown'}`);
+      widget.log('err', sent?.error ?? `Could not send the ${label.toLowerCase()}.`);
+      return;
+    }
+    registry.clear();
+    badServerStreak = 0;
+    widget.log('ok', `${label} sent to ${adapter.name}.`);
+  }
 
   // Adapters can write debug messages into the floating panel (e.g. ChatGPT).
   adapter.debug = (kind, message) => widget.log(kind, message);
@@ -151,6 +195,8 @@
     }
     // The page cleanup follows the setting (and puts everything back when it is turned off).
     WMB.hide?.configure(state.settings.hideProtocol);
+    // The debug recorder follows its own switch (popup → Settings → Debug).
+    WMB.recorder?.configure(state.settings.debugCapture);
     state.servers = snapshot.servers.filter((s) => s.enabled && s.url);
     // A permission changed (the dialog's «Always allow», the panel, the popup): the repeat registry starts
     // over, or an AI retrying a call it was refused would keep getting the old refusal after the user allowed it.
@@ -226,6 +272,8 @@
     const sent = await adapter.sendToolResult(message, {
       autoSend,
       settleMs: attached && allFiles.length ? 1500 : 0,
+      // A halted-only answer is terminal: it must not open a new repeat slot for the same call.
+      countDelivery: !items.every(({ result }) => result?.status === 'halted'),
       callIds,
       conversation,
       turn,
@@ -238,6 +286,23 @@
   /** Backwards-compatible single deliver helper. */
   function deliver(srv, call, result, conversation = null) {
     return deliverBatch([{ srv, call, result }], [], conversation);
+  }
+
+  /**
+   * The compact line of every call this turn ran says how it ended (`hide.js` › `settled`). The result's own
+   * line replaces it when the result message is hidden; this is the guarantee that a line never stays on
+   * `running` because the result could not be shown — a staged send (`autoSend` off), a site that swallowed the
+   * message, a result the cleanup could not hide.
+   * @param {Element} element the message the calls were detected in (the one given to `hide.running`)
+   * @param {{call:object, status:string}[]} items each call with its PROTOCOL status (ok / error / timeout /
+   *        rejected / deduplicated / halted), which is what the line shows
+   */
+  function settleLines(element, items) {
+    try {
+      // The protocol status is already the word the line should show (deduplicated → held, halted → halted).
+      for (const { call, status } of items) WMB.hide?.settled?.(element, call, status);
+      for (const { call, status } of items) WMB.recorder?.note('call-settled', { call: `${call?.server ?? '?'} › ${call?.name ?? '?'}`, status });
+    } catch { /* display only: never break the call */ }
   }
 
   /** Finds the MCP and the tool of a call; if the local state might be stale, it refreshes it once. */
@@ -328,7 +393,7 @@
    * Executes a single call: resolves server/tool, checks repeat cache, asks permission,
    * invokes the tool, and returns { srv, call, result, req } or null if ignored.
    */
-  async function executeCall(call, index = 0, total = 1, deadline = Infinity, conversation = null) {
+  async function executeCall(call, index = 0, total = 1, deadline = Infinity, conversation = null, haltedAtStart = null) {
     const req = new WMB.RequestLifecycle(call);
 
     if (isListTools(call)) {
@@ -343,7 +408,7 @@
     if (remaining() <= 0) {
       req.start().finish({ state: 'timeout', stderr: 'LongArm: the queue time budget was spent before this call could run. Nothing was run. Tell the user and send the remaining calls in a new message.', exitCode: 124 });
       const jsonText = JSON.stringify(req.toJSON(), null, 2);
-      return { srv: { slug: BRIDGE_SERVER }, call, result: { status: 'error', text: jsonText, raw: { content: [{ type: 'text', text: jsonText }] }, note: 'LongArm: the queue time budget expired; this call was NOT run.' }, req };
+      return { srv: { slug: BRIDGE_SERVER }, call, result: { status: 'timeout', text: jsonText, raw: { content: [{ type: 'text', text: jsonText }] }, note: 'LongArm: the queue time budget expired; this call was NOT run.' }, req };
     }
 
     const { srv, tool } = await resolveCall(call);
@@ -402,91 +467,118 @@
     }
 
     const repeatKey = registry.key(srv.slug, call.name, call.arguments ?? {});
-    const repeats = registry.repeats(repeatKey);
-    const cached = registry.lastResult(repeatKey);
-    let cachedState = cached?.status ?? null;
-    try {
-      const parsed = JSON.parse(cached?.raw?.content?.[0]?.text ?? '');
-      if (parsed?.status) cachedState = parsed.status;
-    } catch { /* not a lifecycle JSON: keep the stored status */ }
-    // - allow: an identical call is answered from the previous result (never run twice by accident).
-    // - ask: the user must be asked for every RUN, but a previous REFUSAL is replayed (no dialog again).
-    // - deny: handled below.
-    const dedupEligible = srv.permission === 'allow' || (srv.permission === 'ask' && cachedState === 'cancelled');
-    if (repeats >= MAX_REPEATS && tool && dedupEligible) {
-      if (repeats >= 3) {
-        // Runaway flood: stop running it, but still ANSWER it — a batch must never lose one of its calls.
-        req.start().finish({
-          state: 'failed',
-          stdout: '',
-          stderr: 'LongArm: Runaway loop prevented: this identical call was repeated too many times without a new user turn. It was NOT run. Stop repeating it and ask the user for guidance.',
-          exitCode: 1,
-          cached: false,
-        });
-        const jsonText = JSON.stringify(req.toJSON(), null, 2);
-        widget.log('err', `Suppressed duplicate call ${call.name} (${repeats}×) to break runaway loop.`);
-        registry.bump(repeatKey);
-        return {
-          srv,
-          call,
-          result: {
-            status: 'error',
-            text: jsonText,
-            raw: { content: [{ type: 'text', text: jsonText }] },
-            note: 'LongArm: this call was NOT run: the runaway loop guard stopped it.',
-          },
-          req,
-        };
-      }
+    // The ONE repeat policy lives in call_registry.js: run, replay, hold or halt — decided once, obeyed here.
+    // A tool is read-only only when its server says so (MCP `readOnlyHint`); the default is "it has a side
+    // effect", so an old result is never passed off as a new run.
+    const readOnly = tool?.annotations?.readOnlyHint === true;
+    // A denied server never reaches the policy: its answer is «the user did not allow it», produced every
+    // time (nothing is recorded for it, but a stale permission in this tab must not change the refusal).
+    let decision = srv.permission === 'deny'
+      ? { action: 'run', reason: 'deny', repeats: 0, retryAfterMs: 0, originalRequestId: null, result: null, outcome: null }
+      : registry.decide(repeatKey, { readOnly });
+    // «Always ask» keeps its promise — the user is asked before every RUN — so a repeat re-asks (with the dialog)
+    // instead of being replayed/held. Only the refusal replay (nothing ran: no second dialog) and the hard loop
+    // guard (the AI was already answered repeatedly) reach it.
+    if (srv.permission !== 'allow' && decision.action !== 'halt' && decision.reason !== 'refusal') {
+      decision = { ...decision, action: 'run', reason: 'permission_ask' };
+    }
+    // What the AI needs to retry correctly: why it stopped, the original request, and when the window closes.
+    // `retry_allowed: false` (hold) means "not now"; `terminal` (halt) means "not until a new user turn".
+    const repeatInfo = (action, reason) => ({
+      action,
+      reason,
+      terminal: action === 'halt',
+      ...(action === 'hold' ? { retry_allowed: false } : {}),
+      ...(action === 'halt' ? { requires_new_user_turn: true } : {}),
+      repeats: decision.repeats,
+      window_ms: registry.windowMs,
+      retry_after_ms: Math.round(decision.retryAfterMs),
+      original_request_id: decision.originalRequestId ?? null,
+    });
+    const secondsLeft = Math.max(1, Math.ceil(decision.retryAfterMs / 1000));
+    const originalHint = decision.originalRequestId ? ` (original request_id: ${decision.originalRequestId})` : '';
 
-      if (repeats >= 2) {
-        // Second repeat: explicitly halt the loop with a failure notice so the AI stops repeating
-        req.start().finish({
-          state: 'failed',
-          stdout: '',
-          stderr: 'LongArm: Runaway loop prevented. This identical call was repeated multiple times in the 15-second loop window without argument changes. Halting tool loop to prevent infinite recursion. Stop repeating and ask the user for guidance or wait 15 seconds.',
-          exitCode: 1,
-          cached: false,
-        });
-        const jsonText = JSON.stringify(req.toJSON(), null, 2);
-        const haltResult = {
-          status: 'error',
+    if (decision.action === 'hold' || decision.action === 'halt') {
+      const halted = decision.action === 'halt';
+      // Already halted BEFORE this detection began: the first halt was delivered as the answer. Answering
+      // every further detection AGAIN is what fed the conversation the same halted result over and over
+      // (each delivery prompts the AI, which repeats the call, which produces another halted result...).
+      // It stays blocked, but silently: only a new user turn reopens the request. A call halted by a
+      // SIBLING inside this same batch is not suppressed — every call of a batch still gets its answer.
+      const alreadyHalted = halted && decision.reason === 'halted' && Boolean(haltedAtStart?.has(repeatKey));
+      const status = halted ? 'halted' : 'deduplicated';
+      const why = halted
+        ? decision.reason === 'ignored_hold'
+          ? `Runaway loop prevented: this identical call was already blocked once inside the ${Math.round(registry.windowMs / 1000)}-second window${originalHint} and was sent again anyway, so it was NOT run. This halt is terminal for the turn: do not resend this call or an identical one; only a new user message can reopen it.`
+          : `Runaway loop prevented: this identical call was already answered ${decision.repeats} times inside the ${Math.round(registry.windowMs / 1000)}-second window${originalHint} without a new user turn, so it was NOT run. This halt is terminal for the turn: do not resend this call or an identical one; only a new user message can reopen it.`
+        : decision.reason === 'timeout_ambiguous'
+          ? `This identical call timed out inside the ${Math.round(registry.windowMs / 1000)}-second window${originalHint} and a timeout is ambiguous: it may still be running or may have partially applied, so it was NOT run again. Check the current state (or ask the user) instead of resending it.`
+          : decision.reason === 'repeated_failure'
+            ? `This identical call already failed ${decision.repeats} times inside the ${Math.round(registry.windowMs / 1000)}-second window${originalHint}, so it was NOT tried again. Its earlier error is in the conversation.`
+            : `This identical call already ran ${decision.repeats} time(s) inside the ${Math.round(registry.windowMs / 1000)}-second window${originalHint} and it has side effects, so it was NOT run again. Its previous result is not replayed either: that would report a second run that never happened.`;
+      req.start().finish({
+        state: status,
+        stdout: '',
+        stderr: halted
+          ? `LongArm: ${why}`
+          : `LongArm: ${why} Wait ${secondsLeft} s (retry_after_ms: ${Math.round(decision.retryAfterMs)}), change the arguments, or ask the user. A resend before that is stopped as a runaway loop.`,
+        exitCode: 1,
+        cached: false,
+      });
+      req.repeat = repeatInfo(decision.action, decision.reason);
+      const jsonText = JSON.stringify(req.toJSON(), null, 2);
+      widget.log('err', halted
+        ? `Runaway loop halted (${decision.reason}): ${srv.slug} › ${call.name} (${decision.repeats}×).`
+        : `Duplicate not run (${decision.reason}): ${srv.slug} › ${call.name} (${decision.repeats}×).`);
+      registry.bump(repeatKey);
+      return {
+        srv,
+        call,
+        req,
+        suppressed: alreadyHalted,
+        result: {
+          status,
           text: jsonText,
           raw: { content: [{ type: 'text', text: jsonText }] },
-          note: 'LongArm: Runaway recursion loop halted.',
-        };
-        widget.log('err', `Runaway recursion loop halted for ${srv.slug} › ${call.name}`);
-        registry.bump(repeatKey);
-        return { srv, call, result: haltResult, req };
-      }
+          note: halted
+            ? 'LongArm: the runaway loop guard stopped this call — NOT run, and terminal for this turn. Only a new user message reopens it.'
+            : `LongArm: this call was NOT run (${decision.reason}). Do not resend it; wait at least ${secondsLeft} s (retry_after_ms), or change the arguments.`,
+        },
+      };
+    }
 
-      // First repeat (repeats === 1): serve from cache once with clear cached: true
+    if (decision.action === 'replay') {
       req.start();
       let prevPayload = null;
       try {
-        if (cached?.raw?.content?.[0]?.text) prevPayload = JSON.parse(cached.raw.content[0].text);
+        if (decision.result?.raw?.content?.[0]?.text) prevPayload = JSON.parse(decision.result.raw.content[0].text);
       } catch { /* not json */ }
 
-      const stdout = prevPayload?.result?.stdout ?? cached?.text ?? '';
+      const stdout = prevPayload?.result?.stdout ?? decision.result?.text ?? '';
       const stderr = prevPayload?.result?.stderr ?? '';
       const exitCode = prevPayload?.result?.exit_code ?? 0;
-      const prevState = prevPayload?.status ?? (cached?.status === 'ok' ? 'completed' : 'failed');
+      const prevState = prevPayload?.status ?? (decision.result?.status === 'ok' ? 'completed' : 'failed');
+      const cachedNote = `(LongArm: identical call served from the previous result — nothing was run. Reason: ${decision.reason}. Original request_id: ${decision.originalRequestId ?? 'unknown'}; answer ${decision.repeats + 1} of ${registry.max} in this ${Math.round(registry.windowMs / 1000)}-second window; retry_after_ms: ${Math.round(decision.retryAfterMs)}.)`;
 
       req.finish({
         state: prevState,
         stdout,
-        stderr: stderr ? `${stderr}\n(LongArm: duplicate call intercepted inside loop window; served from cache)` : '(LongArm: duplicate call intercepted inside loop window; served from cache)',
+        stderr: stderr ? `${stderr}\n${cachedNote}` : cachedNote,
         exitCode,
         cached: true,
       });
+      req.repeat = repeatInfo('replay', decision.reason);
       const jsonText = JSON.stringify(req.toJSON(), null, 2);
       const cachedResult = {
-        status: req.state === 'completed' ? 'ok' : (req.state === 'cancelled' ? 'rejected' : 'error'),
+        status: req.state === 'completed' ? 'ok'
+          : req.state === 'cancelled' ? 'rejected'
+            : req.state === 'timeout' ? 'timeout'
+              : 'error',
         text: jsonText,
         raw: { content: [{ type: 'text', text: jsonText }] },
-        note: `LongArm: this call is IDENTICAL to one you already sent within the 15s window: result returned from cache with cached: true.`,
+        note: `LongArm: this call is IDENTICAL to one already answered inside the ${Math.round(registry.windowMs / 1000)}-second window: the previous result was returned with cached: true (nothing was run).`,
       };
-      widget.log('err', `Identical call (${repeats + 1}×): repeating the previous result without running it.`);
+      widget.log('err', `Identical call (${decision.repeats + 1}×): returning the previous result without running it.`);
       registry.bump(repeatKey);
       return { srv, call, result: cachedResult, req };
     }
@@ -552,7 +644,7 @@
             stderr = NOT_ALLOWED_IN_FLIGHT;
             exitCode = 126;
           } else {
-            const isTimeout = /timeout|too long/i.test(response?.error ?? '');
+            const isTimeout = /timeout|timed out|too long/i.test(response?.error ?? '');
             runState = isTimeout ? 'timeout' : 'failed';
             stderr = response?.error ?? 'Unknown error.';
             exitCode = isTimeout ? 124 : 1;
@@ -625,9 +717,12 @@
         req.finish({ state: runState, stdout, stderr, exitCode, durationMs });
         const jsonText = JSON.stringify(req.toJSON(), null, 2);
         result = {
-          // `rejected` is a protocol status of its own: the AI must NOT retry a permission refusal as if it
-          // were a tool error. Every cancelled path (deny, dialog refusal, revoked permission) maps here.
-          status: runState === 'completed' ? 'ok' : (runState === 'cancelled' ? 'rejected' : 'error'),
+          // Every outcome has its OWN protocol status: the AI must not treat a timeout as a clean failure
+          // (it may have partially run), nor a permission refusal as a retryable tool error.
+          status: runState === 'completed' ? 'ok'
+            : runState === 'cancelled' ? 'rejected'
+              : runState === 'timeout' ? 'timeout'
+                : 'error',
           text: jsonText,
           raw: {
             content: [{ type: 'text', text: jsonText }, ...nonTextContent],
@@ -638,7 +733,9 @@
       }
     }
     if (tool && srv.permission !== 'deny') {
-      registry.record(repeatKey, result, repeats + 1);
+      // The count includes every identical answer in the window (runs, replays and holds); the entry keeps the
+      // id of the FIRST run, which is what the later answers point the AI at.
+      registry.record(repeatKey, result, decision.repeats + 1, req.id);
     }
     return { srv, call, result, req };
   }
@@ -670,6 +767,11 @@
     const dropLines = (call = null) => {
       try { WMB.hide?.dropped?.(detected.element, call); } catch { /* display only: never break the call */ }
     };
+    // Whatever `running()` found in the message but no execution accounted for (an echoed placeholder, an
+    // extra block the adapter did not report) must not sit on `running`: the turn is over, so it gets a word.
+    const settleRest = () => {
+      try { WMB.hide?.settled?.(detected.element, null, 'no_result'); } catch { /* display only */ }
+    };
     try {
       // The conversation this detection belongs to: every result of this turn is delivered there or nowhere.
       // The adapter captures it at DETECTION time; falling back to the current URL only covers old callers.
@@ -678,32 +780,64 @@
 
       // The bridge's own call, answered before any server is looked up: asking for the tools is always allowed.
       if (calls.length === 1 && isListTools(calls[0])) {
+        WMB.recorder?.note('call-detected', { call: 'bridge › list_tools' });
         try { WMB.hide?.running?.(detected.element); } catch { /* display only: never break the call */ }
         let delivered = null;
         try { delivered = await answerListTools(detected.ids ?? [], conversation, turn); }
-        finally { if (!delivered?.ok) dropLines(); }
+        finally {
+          if (!delivered?.ok) dropLines();
+          else settleLines(detected.element, [{ call: calls[0], status: 'ok' }]);
+        }
         return;
       }
-      if (!state.settings.bridgeEnabled) return; // bridge off: real calls are ignored
+      // Bridge off: real calls are ignored, and NO `running` line is created for them (one left behind
+      // here would never be settled — that is the widget stuck on `running`).
+      if (!state.settings.bridgeEnabled) return;
+      WMB.recorder?.note('call-detected', { call: `${calls[0].server} › ${calls[0].name}`, batch: calls.length });
       try { WMB.hide?.running?.(detected.element); } catch { /* display only: never break the call */ }
 
       const total = calls.length;
       const deadline = Date.now() + QUEUE_BUDGET_MS; // approvals + reconnects + tools for the WHOLE batch
       const executed = [];
+      // Which calls were terminal BEFORE this message arrived. A halted call from an earlier message is not
+      // answered again; a call halted by a sibling in THIS batch still gets its own answer.
+      const haltedAtStart = registry.snapshotHalted();
       for (let i = 0; i < total; i += 1) {
-        const item = await executeCall(calls[i], i, total, deadline, conversation);
+        const item = await executeCall(calls[i], i, total, deadline, conversation, haltedAtStart);
         if (item) executed.push(item);
         else dropLines(calls[i]); // a placeholder, or the queue budget: this call gets no result
       }
 
-      if (!executed.length) return;
-
-      if (detected.extra > 0 && executed.length === 1) {
-        executed[0].result.note = `LongArm: only the first call was run; ${detected.extra} more were ignored.`;
+      if (!executed.length) {
+        dropLines(); // nothing in this message will get a result: no line may keep claiming it is running
+        return;
       }
 
-      const delivered = await guarded(deliverBatch(executed, detected.ids ?? [], conversation, turn), DELIVER_TIMEOUT_MS, 'The chat did not accept the results in time.');
-      if (!delivered?.ok) dropLines();
+      // Terminal requests are answered ONCE. Every further identical detection (a repaint, the AI resending
+      // the blocked call, a re-render) stays blocked but is NOT delivered again: that is the loop that kept
+      // typing halted results into the chat. Their compact lines go too, so no widget claims a new run.
+      const deliverable = [];
+      for (const item of executed) {
+        if (!item.suppressed) { deliverable.push(item); continue; }
+        dropLines(item.call);
+        widget.log('err', `Halted call repeated (${item.srv.slug} › ${item.call.name}): blocked, no new result delivered — terminal until a new user message.`);
+      }
+      if (!deliverable.length) {
+        dropLines(); // every call of this detection was already terminal
+        return;
+      }
+
+      if (detected.extra > 0 && deliverable.length === 1) {
+        deliverable[0].result.note = `LongArm: only the first call was run; ${detected.extra} more were ignored.`;
+      }
+
+      // The execution is over: its lines say so NOW, not after the (possibly slow) delivery. A result line
+      // replaces its call's line when the result message is hidden; this covers every path where it is not.
+      settleLines(detected.element, deliverable.map(({ call, result }) => ({ call, status: result.status })));
+      settleRest(); // a line `running()` saw but the parser did not execute: no line stays on running
+
+      const delivered = await guarded(deliverBatch(deliverable, detected.ids ?? [], conversation, turn), DELIVER_TIMEOUT_MS, 'The chat did not accept the results in time.');
+      if (!delivered?.ok) dropLines(); // no result reached the chat: a settled line would claim an outcome that did not arrive
       // A readable call next to an unreadable block: the run results went out above and the broken block gets
       // its `format_error` too, so nobody is left waiting for an answer that silently vanished.
       if (detected.badText && !detected.malformed) {

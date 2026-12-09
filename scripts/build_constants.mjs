@@ -36,7 +36,7 @@ const body = `/**
     /** PERMISSIONS + PERMISSION_LABELS: the three states and their full wording. */
     permissions: ${json(PERMISSIONS)},
     permissionLabels: ${json(PERMISSION_LABELS)},
-    /** RESULT_STATUSES: ok | error | rejected | format_error. */
+    /** RESULT_STATUSES: ok | error | timeout | rejected | deduplicated | halted | format_error. */
     statuses: ${json(RESULT_STATUSES)},
     /** CONTENT_TIMEOUTS: tool > call on purpose (see shared/constants.js). */
     timeouts: ${json(CONTENT_TIMEOUTS)},

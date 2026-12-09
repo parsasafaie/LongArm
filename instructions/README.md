@@ -4,8 +4,8 @@
 how to read a result, and how to ask for the tool list. It is generated from the extension itself
 (`npm run instructions` — never edit it by hand), so the text and the parser can never disagree.
 
-The extension writes **nothing** into your chats. Install this text **once** where the platform keeps
-instructions for the model — a Project, a custom GPT, or a Gemini Skill — and from then on:
+The extension writes **nothing** into your chats on its own. Install this text **once** where the platform
+keeps instructions for the model — a Project, a custom GPT, or a Gemini Skill — and from then on:
 
 - in a ChatGPT/Claude **Project** the rules travel with every message; in a Gemini **Skill** they apply
   to the chat once you add it — type `/` and pick the skill (Gemini also applies it on its own when it
@@ -16,6 +16,10 @@ instructions for the model — a Project, a custom GPT, or a Gemini Skill — an
   results come back in call order, one block per call;
 - a wrong server or tool name is answered with the valid list, so the AI recovers on its own.
 
+Where a chat cannot carry instructions, or the AI has forgotten them, the floating panel's **Instruction**
+button types this text into the current chat; **Reminder** sends a short nudge that the tools are
+available. Both happen only when you press them.
+
 ## Where to put it
 
 | Platform | Where | Notes |
@@ -23,7 +27,7 @@ instructions for the model — a Project, a custom GPT, or a Gemini Skill — an
 | **Claude** | A **Project** → its *Instructions* | Paste the text. Chats must be started inside that Project. |
 | **ChatGPT** | A **Project** → its instructions (or upload `instructions.txt` as a project file), or a **custom GPT** with the text in its instructions | The *Settings → Personalization → Custom instructions* boxes are too small (≈1500 characters) — use a Project or a GPT. |
 | **Gemini** | A **Skill** → its *instructions*: create it once with **Customize Skills → Create → Create manually**, paste the text into the *instructions* and save | Use it in any chat by typing `/` and picking the skill (Gemini also applies it on its own when relevant). |
-| **DeepSeek** | — | It has no place for instructions, so the AI there cannot be told about the tools. |
+| **DeepSeek** | — | No place for instructions: press **Instruction** in the floating panel once per chat. |
 
 The welcome page shows this text with a **Copy** button, so you can paste it without opening the
 file by hand.

@@ -19,6 +19,7 @@
     "hideProtocol": true,
     "focusFallback": true,
     "autoEnableDiscovered": false,
+    "debugCapture": false,
     "controlPort": 8099
   },
     /** PERMISSIONS + PERMISSION_LABELS: the three states and their full wording. */
@@ -32,11 +33,14 @@
     "ask": "Always ask",
     "deny": "Never allow"
   },
-    /** RESULT_STATUSES: ok | error | rejected | format_error. */
+    /** RESULT_STATUSES: ok | error | timeout | rejected | deduplicated | halted | format_error. */
     statuses: [
     "ok",
     "error",
+    "timeout",
     "rejected",
+    "deduplicated",
+    "halted",
     "format_error"
   ],
     /** CONTENT_TIMEOUTS: tool > call on purpose (see shared/constants.js). */
@@ -50,7 +54,7 @@
     /** REPEAT_CALLS: the window in which an identical call is answered from the previous result. */
     repeat: {
     "windowMs": 15000,
-    "max": 1
+    "max": 4
   },
   };
 })();

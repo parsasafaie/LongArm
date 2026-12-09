@@ -5,7 +5,7 @@
 (() => {
   'use strict';
   const WMB = (globalThis.WMB = globalThis.WMB || {});
-  WMB.VERSION = '0.2.1';
+  WMB.VERSION = '0.3.0';
 
   const nativeSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -79,6 +79,49 @@
     });
   };
 
+  // ───────────────────────── Log ─────────────────────────
+  // One line for every event worth explaining later. The panel shows the last few in memory; the page keeps a
+  // ring (tests and the panel's own history) and the background PERSISTS the lines, so the popup can download a
+  // complete log. "The button did nothing" is otherwise a guess: the log says which click arrived, which handler
+  // ran, and where a send stopped.
+  const LOG_RING = 300;
+  const LOG_BATCH = 20;
+  WMB.logRing = [];
+  let logQueue = [];
+  let logTimer = 0;
+  // Mirror into the page console only inside a real extension page: a unit test's mock has no manifest and
+  // would drown its own output in the lines it is exercising.
+  const MIRROR = (() => { try { return Boolean(globalThis.chrome?.runtime?.id && globalThis.chrome?.runtime?.getManifest); } catch { return false; } })();
+
+  const flushLogs = () => {
+    logTimer = 0;
+    const entries = logQueue;
+    logQueue = [];
+    if (entries.length) WMB.bg({ type: 'LOG_APPEND', entries }); // never awaited: the page never waits for a log
+  };
+
+  /**
+   * Records one line. `level` is debug / info / warn / error. The message is plain text: never tool arguments or
+   * page content — the log is downloaded and may travel with a bug report.
+   */
+  WMB.log = (level, message) => {
+    const lvl = level === 'error' || level === 'warn' || level === 'debug' ? level : 'info';
+    const entry = { t: Date.now(), lvl, msg: String(message ?? '').slice(0, 400) };
+    WMB.logRing.push(entry);
+    if (WMB.logRing.length > LOG_RING) WMB.logRing.splice(0, WMB.logRing.length - LOG_RING);
+    logQueue.push(entry);
+    if (logQueue.length >= LOG_BATCH) flushLogs();
+    else if (!logTimer) logTimer = setTimeout(flushLogs, 500);
+    if (MIRROR) try { (lvl === 'error' ? console.error : lvl === 'warn' ? console.warn : console.log)(`[LongArm] ${entry.msg}`); } catch { /* no console */ }
+    return entry;
+  };
+
+  // An exception that kills a content script is invisible to the user and to a bug report; it becomes a line.
+  try {
+    addEventListener('error', (event) => WMB.log('error', `uncaught: ${event.message} @ ${event.filename}:${event.lineno}`));
+    addEventListener('unhandledrejection', (event) => WMB.log('error', `unhandled rejection: ${event.reason?.message ?? event.reason}`));
+  } catch { /* not a window (a unit test) */ }
+
   /**
    * RequestLifecycle — State machine managing the lifecycle of an MCP tool invocation:
    *   'queued' -> 'running' -> 'completed' | 'failed' | 'timeout' | 'cancelled'
@@ -93,6 +136,17 @@
       this.finishedAt = null;
       this.durationMs = 0;
       this.cached = false;
+      /**
+       * Why this call was not run (or was answered from the previous result): set by core_bridge before
+       * finish() when the repeat policy stopped it. It is the retry contract the AI needs — the reason, the
+       * id of the ORIGINAL request and how long the window has left — so it travels in the JSON, not only
+       * in prose. `retry_allowed: false` (hold) means "not before retry_after_ms"; `terminal` (halt) means
+       * "not until a new user turn", and a halt also carries `requires_new_user_turn`. null on a normal run.
+       * @type {{action:string, reason:string, retry_allowed?:boolean, terminal:boolean,
+       *         requires_new_user_turn?:boolean, repeats:number, window_ms:number,
+       *         retry_after_ms:number, original_request_id:string|null}|null}
+       */
+      this.repeat = null;
       this.result = {
         stdout: '',
         stderr: '',
@@ -134,6 +188,7 @@
         },
         result: this.result,
         cached: this.cached,
+        ...(this.repeat ? { repeat: this.repeat } : {}),
       };
     }
   }
@@ -178,6 +233,17 @@
     return [];
   };
 
+  /** `div.cls[data-testid=x]` — short, for a log line (never text content). */
+  WMB.describeElement = (el) => {
+    if (!el) return 'none';
+    const tag = String(el.tagName || el.nodeName || '?').toLowerCase();
+    const id = el.id ? `#${el.id}` : '';
+    const cls = typeof el.className === 'string' && el.className.trim()
+      ? `.${el.className.trim().split(/\s+/).slice(0, 3).join('.')}` : '';
+    const testid = el.getAttribute?.('data-testid');
+    return `${tag}${id}${cls}${testid ? `[data-testid=${testid}]` : ''}`;
+  };
+
   /**
    * Is this element part of a Writing Block (Canvas, Artifact, document editor, side panel) rather than the chat?
    *
@@ -186,12 +252,21 @@
    * the composer and every message turn outside a <form>, so the main composer was refused and results were
    * never written into the chat.
    */
+  let blockReason = ''; // why the last isWritingBlock call said yes (the log quotes it)
+  WMB.writingBlockReason = () => blockReason;
   WMB.isWritingBlock = (el) => {
+    blockReason = '';
     if (!el || typeof el.closest !== 'function') return false;
 
     try {
       // The chat composer itself is never a writing block, wherever the site puts it.
       if (el.id === 'prompt-textarea' || el.closest('#prompt-textarea')) return false;
+      // Claude's own composer: a TipTap/ProseMirror editor that sits inside layout wrappers which can carry
+      // writing-block-looking names (it IS the chat input, and its editor is never an artifact editor).
+      if (el.closest('[data-testid="chat-input" i]')) return false;
+      // Gemini's own composer: a Quill editor inside <rich-textarea>, and its chat window carries the layout
+      // class `lm-canvas-styling` — which the canvas heuristic below would otherwise take for an editor.
+      if (el.closest('rich-textarea')) return false;
       const chatForm = el.closest('form');
       if (chatForm && (chatForm.querySelector('#prompt-textarea') || chatForm.querySelector('button[data-testid*="send" i]'))) return false;
 
@@ -208,11 +283,13 @@
         '[class*="side-panel" i]',
         '[data-editor="canvas" i]',
       ].join(', '));
-      if (blockContainer) return true;
+      if (blockContainer) { blockReason = `writing-block container ${WMB.describeElement(blockContainer)}`; return true; }
 
       const testId = el.getAttribute?.('data-testid') || '';
       const className = String(el.className || '');
-      return el.getAttribute?.('data-editor') === 'canvas' || /canvas|document-editor/i.test(testId) || /canvas-editor|document-editor/i.test(className);
+      const hit = el.getAttribute?.('data-editor') === 'canvas' || /canvas|document-editor/i.test(testId) || /canvas-editor|document-editor/i.test(className);
+      if (hit) blockReason = `element attribute ${WMB.describeElement(el)}`;
+      return hit;
     } catch {
       return false; // an exception here must never block the chat: the explicit containers above are the protection
     }
@@ -524,6 +601,11 @@
   dom.setText = async (el, text, { append = true, pasteFirst = true } = {}) => {
     // 1. Target validation: abort immediately if target is missing or a Writing Block
     if (!el || WMB.isWritingBlock?.(el)) {
+      try {
+        const chain = [];
+        for (let at = el, depth = 0; at && depth < 7; at = at.parentElement, depth += 1) chain.push(WMB.describeElement(at));
+        WMB.log?.('error', `setText refused: ${!el ? 'no element' : WMB.writingBlockReason?.() || 'writing block'} · ${chain.join(' < ')}`);
+      } catch { /* diagnostics only */ }
       return false;
     }
 
@@ -574,6 +656,9 @@
       }
     };
 
+    // Which editor this is, and whether it can be driven: the two facts a "could not write" report needs.
+    WMB.log?.('debug', `setText: <${el.tagName.toLowerCase()} class="${String(el.className || '').slice(0, 60)}" contenteditable=${el.getAttribute('contenteditable')} editable=${el.isContentEditable}> focused=${isTargetFocused()} selection=${isSelectionInTarget()}`);
+
     // The target is the chat composer (a writing block was refused at the top), so focus and caret are placed
     // HERE instead of bailing out: a React/ProseMirror composer ignores raw textContent writes, so the direct-DOM
     // path produced empty sends (the text looked written, the editor state never got it, nothing was submitted).
@@ -621,6 +706,7 @@
     if (pasteFirst) {
       // Pasted text keeps its line breaks in the editors that matter; a leading blank line separates it from a draft.
       try { await paste(append && hadText ? `\n\n${text}` : text); } catch { /* no clipboard support */ }
+      WMB.log?.('debug', `setText paste: landed=${landed()} len=${dom.getText(el).length}`);
       if (landed()) return true;
     }
 
@@ -641,10 +727,13 @@
         });
         await WMB.sleep(50);
         if (dom.getText(el).length > afterDelete) return true;
+        WMB.log?.('debug', `setText exec: nothing landed (len=${dom.getText(el).length})`);
       } catch { /* no execCommand support: the direct write below is the fallback */ }
     }
 
     // Direct assignment fallback - 100% scoped to el
-    return dom.setDirectText(el, text, { append });
+    const written = dom.setDirectText(el, text, { append });
+    WMB.log?.(written ? 'debug' : 'error', `setText direct: ${written ? 'landed' : 'REVERTED by the page'} len=${dom.getText(el).length}`);
+    return written;
   };
 })();

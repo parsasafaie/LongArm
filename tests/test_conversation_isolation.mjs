@@ -54,7 +54,7 @@ const claudeShell = (thread) => `<!doctype html><html><body><main><div class="th
 <fieldset><div contenteditable="true" class="ProseMirror"></div></fieldset></body></html>`;
 
 /** One page load. `storage` is the sessionStorage shared across reloads of the SAME tab. */
-function load(storage, { url = 'https://chatgpt.com/c/chat-a', history = '', onCall, site = 'chatgpt', autoSend = true, permission = 'allow', bridgeEnabled = true, hideProtocol = false, setup, claims = null } = {}) {
+function load(storage, { url = 'https://chatgpt.com/c/chat-a', history = '', onCall, site = 'chatgpt', autoSend = true, permission = 'allow', bridgeEnabled = true, hideProtocol = false, setup, claims = null, tools: toolList = null } = {}) {
   const claude = site === 'claude';
   const dom = new JSDOM(claude ? claudeShell(history) : shell(history), { url });
   const { window } = dom;
@@ -82,7 +82,7 @@ function load(storage, { url = 'https://chatgpt.com/c/chat-a', history = '', onC
   context.globalThis = context;
 
   const servers = [{ id: 's1', slug: 'terminal', name: 'terminal', url: 'ws://x', enabled: true, permission, status: 'connected' }];
-  const tools = [{ server: 'terminal', name: 'run_command', inputSchema: { type: 'object', properties: { command: { type: 'string' } } } }];
+  const tools = toolList ?? [{ server: 'terminal', name: 'run_command', inputSchema: { type: 'object', properties: { command: { type: 'string' } } } }];
   context.chrome = {
     runtime: {
       id: 'ext',
@@ -1068,8 +1068,224 @@ scenario(42, async () => {
   page.stop();
 });
 
+// ───────────── 43. A read-only duplicate is served from the previous result (cached: true) ─────────────
+// The policy split: re-reading something cannot change anything, so the AI gets the previous answer instead
+// of a second run — with the original request id and the time left in the window.
+scenario(43, async () => {
+  const storage = {};
+  const tools = [{ server: 'terminal', name: 'terminal_info', inputSchema: { type: 'object', properties: {} }, annotations: { readOnlyHint: true } }];
+  const info = { mcp_call: { server: 'terminal', name: 'terminal_info', arguments: {} } };
+  const page = load(storage, { url: 'https://chatgpt.com/c/chat-a', history: '', tools });
+  await wait(400);
+  page.adapter.markActivity();
+  page.append(turn('user', '<p>info</p>') + turn('assistant', multiBlock(info, info)));
+  await wait(2200);
+  await scan(page, 10);
+  assert.deepEqual(page.ran, ['terminal_info'], 'a read-only call twice in one message runs once');
+  assert.equal(page.sent.length, 1, 'one result message');
+  assert.ok(page.sent[0].includes('"cached": true'), 'the duplicate is served from the previous result');
+  assert.ok(page.sent[0].includes('"action": "replay"'), 'and the answer says how it was answered');
+  assert.ok(page.sent[0].includes('"reason": "read_only"'), 'because the tool is read-only');
+  assert.ok(/"original_request_id": "[0-9a-f-]{36}"/.test(page.sent[0]), 'the answer points at the original request');
+  assert.ok(/"retry_after_ms": \d+/.test(page.sent[0]), 'and says when the window closes');
+  page.stop();
+});
+
+// ───────────── 44. A side-effecting duplicate is never handed the old result ─────────────
+scenario(44, async () => {
+  const storage = {};
+  const page = load(storage, { url: 'https://chatgpt.com/c/chat-a', history: '' });
+  await wait(400);
+  page.adapter.markActivity();
+  const same = call('echo SIDE_EFFECT');
+  page.append(turn('user', '<p>run</p>') + turn('assistant', multiBlock(same, same)));
+  await wait(2200);
+  await scan(page, 10);
+  assert.deepEqual(page.ran, ['echo SIDE_EFFECT'], 'the side effect runs exactly once');
+  assert.ok(page.sent[0].includes('"cached": false'), 'the duplicate is NOT served an old successful result');
+  assert.ok(page.sent[0].includes('"action": "hold"') && page.sent[0].includes('"reason": "side_effect"'), 'it is held, with the reason');
+  assert.ok(page.sent[0].includes('a second run that never happened'), 'the bridge never reports a run that did not happen');
+  page.stop();
+});
+
+// ───────────── 45. A halt is delivered ONCE; repeated detections are not answered again ─────────────
+// Five identical calls, no new user turn: one run, one hold, one halt. The 4th and 5th detections are still
+// blocked, but they produce NO new result in the chat — the repeated `halted` messages were the loop.
+scenario(45, async () => {
+  const storage = {};
+  const page = load(storage, { url: 'https://chatgpt.com/c/chat-a', history: '' });
+  await wait(400);
+  page.adapter.markActivity();
+  for (let i = 0; i < 5; i += 1) {
+    page.append(turn('assistant', block(call('echo RUNNING_AWAY'))));
+    await wait(1400);
+    await scan(page, 3);
+  }
+  assert.deepEqual(page.ran, ['echo RUNNING_AWAY'], 'the side effect runs once, however many times it is asked');
+  assert.equal(page.sent.length, 3, 'run → hold → halt, and NOTHING after the terminal halt');
+  const actions = page.sent.map((text) => /"action": "([a-z]+)"/.exec(text)?.[1] ?? 'run');
+  assert.deepEqual(actions, ['run', 'hold', 'halt'], 'the ladder ends at the first halt');
+  assert.match(page.sent[1], /status="deduplicated"/, 'the hold is classified as deduplicated, not as an execution error');
+  assert.ok(page.sent[1].includes('"retry_allowed": false'), 'a hold blocks the retry until the time inside');
+  assert.ok(!page.sent[1].includes('"terminal": true'), 'a hold expires; it is not terminal');
+  const halt = page.sent[2];
+  assert.match(halt, /status="halted"/, 'the resend of a blocked call is a halt');
+  assert.ok(halt.includes('"reason": "ignored_hold"'), 'and it says the hold was ignored');
+  assert.ok(halt.includes('"terminal": true') && halt.includes('"requires_new_user_turn": true'), 'with the terminal retry contract');
+  assert.ok(!page.sent.some((text) => text.includes('"reason": "halted"')), 'no repeated halted result was delivered');
+
+  // A real user turn is what reopens the request (the registry is cleared by the user message).
+  page.append(turn('user', '<p>try it again</p>'));
+  await wait(600);
+  page.adapter.markActivity();
+  page.append(turn('assistant', block(call('echo RUNNING_AWAY'))));
+  await wait(1600);
+  await scan(page, 3);
+  assert.equal(page.ran.length, 2, 'a new user turn lets the identical call run again');
+  assert.equal(page.sent.length, 4, 'and that fresh run is delivered');
+  assert.ok(!page.sent[3].includes('"repeat"'), 'it is a normal run, not a blocked answer');
+  page.stop();
+});
+
+// ───────────── 46. A failed call gets one real retry, then is held until the window closes ─────────────
+scenario(46, async () => {
+  const storage = {};
+  const page = load(storage, {
+    url: 'https://chatgpt.com/c/chat-a',
+    history: '',
+    onCall: () => ({ ok: false, error: 'a transient failure' }),
+  });
+  await wait(400);
+  page.adapter.markActivity();
+  page.append(turn('assistant', block(call('echo FLAKY'))));
+  await wait(1600);
+  await scan(page, 3);
+  assert.deepEqual(page.ran, ['echo FLAKY'], 'the first attempt runs');
+  assert.ok(page.sent.at(-1).includes('"cached": false'), 'a failure is reported as it is');
+
+  page.append(turn('assistant', block(call('echo FLAKY'))));
+  await wait(1600);
+  await scan(page, 3);
+  assert.equal(page.ran.length, 2, 'the identical call after a failure really retries (not replayed)');
+  assert.ok(!page.sent.at(-1).includes('"repeat"'), 'the retry is a normal run, not a repeat answer');
+
+  page.append(turn('assistant', block(call('echo FLAKY'))));
+  await wait(1600);
+  await scan(page, 3);
+  assert.equal(page.ran.length, 2, 'after two failures the call is not hammered again');
+  const held = page.sent.at(-1);
+  assert.ok(held.includes('"action": "hold"') && held.includes('"reason": "repeated_failure"'), 'it is held with the reason');
+  assert.ok(/"retry_after_ms": \d+/.test(held), 'and the wait before another attempt');
+  page.stop();
+});
+
+// ───────────── 47. Compact mode: the line leaves `running` even when the result is only staged ─────────────
+// With autoSend=false the result never enters the chat as a message, so no result line can replace the call's
+// line. The line used to sit on `running` for ten minutes; it must settle on the call's real outcome instead.
+scenario(47, async () => {
+  const storage = {};
+  const page = load(storage, {
+    site: 'claude', url: 'https://claude.ai/chat/a', history: claudeTurn('user', '<p>check</p>'),
+    hideProtocol: true, autoSend: false,
+  });
+  await wait(2600);
+  page.adapter.markActivity();
+  page.append(claudeTurn('assistant', `<p>Let me check: ${JSON.stringify(call('echo STAGED'))}</p>`));
+  await wait(2400);
+  await scan(page, 10);
+  assert.deepEqual(page.ran, ['echo STAGED'], 'the call ran');
+  assert.equal(page.sent.length, 1, 'its result was written (staged) into the composer');
+  const chips = [...page.doc.querySelectorAll('[data-wmb-chip]')].map((chip) => chip.textContent);
+  assert.equal(chips.length, 1, 'the call has its compact line');
+  assert.ok(!chips[0].includes('running'), 'and it does NOT stay on running when the result cannot become a line');
+  assert.ok(chips[0].includes('ok'), 'it says how the call ended');
+  page.stop();
+});
+
+// ───────────── 48. Normal mode: no lines at all, same delivery (the lifecycle events are inert) ─────────────
+scenario(48, async () => {
+  const storage = {};
+  const page = load(storage, {
+    site: 'claude', url: 'https://claude.ai/chat/a', history: claudeTurn('user', '<p>check</p>'),
+    hideProtocol: false, autoSend: false,
+  });
+  await wait(2600);
+  page.adapter.markActivity();
+  page.append(claudeTurn('assistant', `<p>Let me check: ${JSON.stringify(call('echo NORMAL'))}</p>`));
+  await wait(2400);
+  await scan(page, 10);
+  assert.deepEqual(page.ran, ['echo NORMAL'], 'the call ran');
+  assert.equal(page.sent.length, 1, 'its result was delivered the same way');
+  assert.equal(page.doc.querySelectorAll('[data-wmb-chip]').length, 0, 'compact mode off: no lines exist');
+  page.stop();
+});
+
+// ───────────── 49. Bridge off: a detected call creates no `running` line that would never settle ─────────────
+scenario(49, async () => {
+  const storage = {};
+  const page = load(storage, {
+    url: 'https://chatgpt.com/c/chat-a', history: '', bridgeEnabled: false, hideProtocol: true,
+  });
+  await wait(500);
+  page.adapter.markActivity();
+  page.append(turn('user', '<p>run</p>') + turn('assistant', block(call('echo BRIDGE_OFF'))));
+  await wait(2200);
+  await scan(page, 10);
+  assert.deepEqual(page.ran, [], 'the bridge is off: nothing runs');
+  assert.equal(page.sent.length, 0, 'and nothing is delivered');
+  const lines = [...page.doc.querySelectorAll('[data-wmb-chip]')].map((chip) => chip.textContent);
+  assert.equal(lines.length, 0, 'no widget is left claiming a call is running');
+  page.stop();
+});
+
+// ───────────── 50. A timeout is its own status, and a side effect is never retried after it ─────────────
+scenario(50, async () => {
+  const storage = {};
+  let calls = 0;
+  const page = load(storage, {
+    url: 'https://chatgpt.com/c/chat-a', history: '',
+    onCall: () => {
+      calls += 1;
+      return { ok: false, error: 'Timed out on «tools/call». The tool may still be running or may have partially applied; do not resend the same call until you check its effect.' };
+    },
+  });
+  await wait(400);
+  page.adapter.markActivity();
+  page.append(turn('assistant', block(call('echo AMBIGUOUS'))));
+  await wait(1600);
+  await scan(page, 3);
+  assert.equal(calls, 1, 'the first attempt ran (and timed out)');
+  assert.match(page.sent[0], /status="timeout"/, 'the timeout has its own protocol status');
+  assert.ok(page.sent[0].includes('"status": "timeout"'), 'and the request JSON says timeout too');
+
+  page.append(turn('assistant', block(call('echo AMBIGUOUS'))));
+  await wait(1600);
+  await scan(page, 3);
+  assert.equal(calls, 1, 'the identical side-effecting call is NOT retried after a timeout');
+  assert.match(page.sent[1], /status="deduplicated"/, 'it is blocked as a duplicate (held), not run');
+  assert.ok(page.sent[1].includes('"reason": "timeout_ambiguous"'), 'and the reason names the ambiguity');
+  page.stop();
+});
+
+// ───────────── 51. An old result that quotes a call is DATA: it must never run again ─────────────
+scenario(51, async () => {
+  const storage = {};
+  const page = load(storage, { url: 'https://chatgpt.com/c/chat-a', history: '' });
+  await wait(400);
+  page.adapter.markActivity();
+  // A result (the extension's own format) whose body contains the original call JSON: the AI may quote it,
+  // but it is a past answer, not a new request.
+  const quoted = `[MCP_RESULT server="terminal" tool="run_command" status="ok"]\n${JSON.stringify(call('echo OLD_RESULT'))}\n[/MCP_RESULT]`;
+  page.append(turn('assistant', `<p>${quoted}</p>`));
+  await wait(2200);
+  await scan(page, 10);
+  assert.deepEqual(page.ran, [], 'a result that quotes a call is not a request');
+  assert.equal(page.sent.length, 0, 'nothing new is delivered for it');
+  page.stop();
+});
+
 // Every scenario ran concurrently above; the assertion failures must fail THIS process, and the jsdom
 // observers/heartbeats must not keep it alive (the old suite printed ✔ and then hung forever).
 await Promise.all(pending);
-console.log('✔ test_conversation_isolation: switch, open, refresh, reconnect, navigate mid-flight/after, batch, duplicate ids, late result, restore, text growth, late URL, two new chats, multiply-staged — each runs and delivers exactly once, in the right chat');
+console.log('✔ test_conversation_isolation: switch, open, refresh, reconnect, navigate mid-flight/after, batch, duplicate ids, late result, restore, text growth, late URL, two new chats, multiply-staged, repeat policy, halt-once delivery, timeout classification, bridge-off widgets, quoted-result inertness — each runs and delivers exactly once, in the right chat');
 process.exit(0);

@@ -16,6 +16,25 @@
     const el = document.createElement(tag);
     for (const [key, value] of Object.entries(attrs)) {
       if (key === 'class') el.className = value;
+      else if (key === 'onclick') {
+        // A page can swallow the CLICK of anything outside its own app root in the capture phase (Claude and
+        // Gemini do), which left every button of the panel dead. Pointer events still arrive, so the action runs
+        // on pointerup; `click` stays for keyboard activation (Enter/Space), and a click right after a pointerup
+        // is the same gesture, not a second one.
+        let pointerAt = 0;
+        const label = () => `${String(el.textContent ?? '').replace(/\s+/g, ' ').trim().slice(0, 24)
+          || el.getAttribute?.('aria-label') || el.tagName}`;
+        const run = (e, via) => {
+          try { WMB.log?.('debug', `${via} → button "${label()}"`); } catch { /* logging never blocks an action */ }
+          value(e);
+        };
+        el.addEventListener('pointerup', (e) => {
+          if (el.disabled || (e.button !== 0 && e.pointerType === 'mouse')) return;
+          pointerAt = Date.now();
+          run(e, 'pointerup');
+        });
+        el.addEventListener('click', (e) => { if (Date.now() - pointerAt >= 500) run(e, 'click'); });
+      }
       else if (key.startsWith('on')) el.addEventListener(key.slice(2), value);
       else if (value !== false && value != null) el.setAttribute(key, value);
     }
@@ -59,6 +78,14 @@
       display: flex; gap: 7px; align-items: center; padding: 3px 4px 3px 0; border: 0; background: transparent;
       color: inherit; font: inherit; font-weight: 600; font-size: 12px; cursor: grab; white-space: nowrap;
     }
+
+    /* The two send buttons live in the pill: small, quiet, and never a drag handle. */
+    .pill-action {
+      flex: none; padding: 2px 6px; border-radius: 5px; border: 1px solid var(--line);
+      background: transparent; color: var(--muted); font-size: 10px; font-weight: 600; line-height: 1.5;
+    }
+    .pill-action:hover { color: var(--fg); border-color: var(--muted); }
+    .pill-action:disabled { opacity: .45; cursor: default; }
 
     .wrap.dragging .pill, .wrap.dragging .pill-main { cursor: grabbing; }
     .wrap.dragging { transition: none !important; }
@@ -132,7 +159,29 @@
       this.shadow.append(h('style', {}, CSS), this.root, this.modalLayer);
       document.documentElement.append(this.host);
       this.#initDrag();
+      this.#watchPageEvents();
       this.render();
+      // Proves which build is running in this tab, before any click is even tried.
+      WMB.log?.('info', `widget ready on ${location.hostname}${location.pathname}`);
+    }
+
+    /**
+     * Records whether the page lets pointer and click events reach the widget. A site can stop them in the
+     * capture phase for anything outside its own app root; then a button looks dead while nothing in the widget
+     * ever ran. Those two failures look identical to the user and different in the log.
+     */
+    #watchPageEvents() {
+      for (const type of ['pointerdown', 'pointerup', 'click']) {
+        window.addEventListener(type, (e) => {
+          const path = typeof e.composedPath === 'function' ? e.composedPath() : [];
+          if (!path.includes(this.host)) return;
+          const first = path[0];
+          const target = first?.tagName
+            ? `${String(first.tagName).toLowerCase()}${typeof first.className === 'string' && first.className.trim() ? `.${first.className.trim().split(/\s+/)[0]}` : ''}`
+            : '?';
+          WMB.log?.('debug', `${type} reached the widget: ${target}${e.defaultPrevented ? ' (defaultPrevented)' : ''}`);
+        }, true);
+      }
     }
 
     // ═════════════════════════════ Window drag ═════════════════════════════
@@ -201,9 +250,9 @@
 
       // Event delegation: the handle is the pill (or its content).
       this.root.addEventListener('pointerdown', (e) => this.#onPointerDown(e));
-      // Double click on the pill → back to the default.
+      // Double click on the pill → back to the default (the send buttons are not a drag handle).
       this.root.addEventListener('dblclick', (e) => {
-        if (e.target.closest('.pill')) this.#resetPosition();
+        if (e.target.closest('.pill') && !e.target.closest('.pill-action')) this.#resetPosition();
       });
     }
 
@@ -212,6 +261,8 @@
 
     #onPointerDown(e) {
       if (e.button !== 0 && e.pointerType === 'mouse') return;
+      // The send buttons are actions, not a drag handle.
+      if (e.target.closest('.pill-action')) return;
       // Handle: the whole pill, or the panel head (except its buttons).
       let handle = e.target.closest('.pill');
       if (!handle) {
@@ -263,6 +314,7 @@
     log(kind, text) {
       this.logs.unshift({ kind, text, ts: new Date() });
       this.logs.length = Math.min(this.logs.length, 6);
+      try { WMB.log?.(kind === 'err' ? 'error' : 'info', text); } catch { /* logging never breaks the panel */ }
       this.render();
     }
 
@@ -313,7 +365,22 @@
         onclick: () => { if (this.#justDragged()) return; this.open = !this.open; this.render(); },
       },
       h('i', { class: `dot ${pending ? 'warn' : allUp && this.model.bridgeEnabled ? 'ok' : ''}` }),
-      h('span', {}, pending ? `${pending} call${pending > 1 ? 's' : ''} pending approval` : activeLabel)));
+      h('span', {}, pending ? `${pending} call${pending > 1 ? 's' : ''} pending approval` : activeLabel)),
+      // Explicit, user-triggered sends: the full rules, or a one-paragraph nudge that the tools are there.
+      h('button', {
+        class: 'pill-action', type: 'button',
+        title: 'Send instruction: type the LongArm rules into this chat',
+        'aria-label': 'Send instruction',
+        disabled: !this.model.bridgeEnabled,
+        onclick: () => { if (this.#justDragged()) return; this.handlers.onSendInstruction?.(); },
+      }, 'Instruction'),
+      h('button', {
+        class: 'pill-action', type: 'button',
+        title: 'Send reminder: a short note that the AI has tool access',
+        'aria-label': 'Send reminder',
+        disabled: !this.model.bridgeEnabled,
+        onclick: () => { if (this.#justDragged()) return; this.handlers.onSendReminder?.(); },
+      }, 'Reminder'));
 
       this.root.replaceChildren(...(this.open ? [this.#panel()] : []), pill);
       // On open (or if it ended up outside), adjust so nothing is left off-screen.
@@ -363,7 +430,7 @@
             this.#permSelect(common, (value) => this.handlers.onSetPermission(null, value), 'Permission for all MCPs'))
           : null,
 
-        h('p', { class: 'muted' }, 'The AI learns the rules from the Project/Skill you installed and asks for the tool list itself with a list_tools call. The extension writes nothing into the conversation.'),
+        h('p', { class: 'muted' }, 'The AI learns the rules from the Project/Skill you installed and asks for the tool list itself with a list_tools call. The extension writes nothing into the conversation on its own: Instruction and Reminder in the pill send those texts only when you press them.'),
 
         h('div', { class: 'row' },
           h('button', { class: bridgeEnabled ? 'danger' : 'primary', onclick: () => this.handlers.onToggleBridge(!bridgeEnabled) },

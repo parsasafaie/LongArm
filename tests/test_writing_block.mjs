@@ -75,6 +75,8 @@ class MockElement {
           if (p === 'aside' && curr.tagName === 'ASIDE') return curr;
           if (p === 'article' && curr.tagName === 'ARTICLE') return curr;
           if (p === '[role="region"]' && curr.attrs.role === 'region') return curr;
+          if (p === 'rich-textarea' && curr.tagName === 'RICH-TEXTAREA') return curr;
+          if (p.startsWith('[data-testid="chat-input"') && curr.attrs['data-testid'] === 'chat-input') return curr;
           if (p.includes('canvas') && (curr.className.includes('canvas') || (curr.attrs['data-testid'] || '').includes('canvas'))) return curr;
           if (p.includes('artifact') && (curr.className.includes('artifact') || (curr.attrs['data-testid'] || '').includes('artifact'))) return curr;
           if (p.includes('document') && (curr.className.includes('document') || (curr.attrs['data-testid'] || '').includes('document'))) return curr;
@@ -185,6 +187,28 @@ body.append(canvasPanel);
 // Check isWritingBlock
 assert.equal(adapter.isWritingBlock(canvasEditor), true, 'Test 2a: Canvas editor is recognized as a writing block');
 assert.equal(adapter.isWritingBlock(chatComposer), false, 'Test 2b: Main chat composer is NOT a writing block');
+
+// Test 2d/2e: a site's own composer marked data-testid="chat-input" (Claude: TipTap/ProseMirror inside layout
+// wrappers that look like a side panel) is the chat, not a writing block; the canvas editor stays refused.
+const claudePane = new MockElement('ASIDE', 'claude-layout', '', {});
+const claudeComposer = new MockElement('DIV', '', 'tiptap ProseMirror', { contenteditable: 'true', 'data-testid': 'chat-input' });
+claudePane.append(claudeComposer);
+body.append(claudePane);
+assert.equal(context.WMB.isWritingBlock(claudeComposer), false, 'Test 2d: data-testid=chat-input is the chat composer');
+assert.equal(context.WMB.isWritingBlock(canvasEditor), true, 'Test 2e: the canvas editor is still a writing block');
+body.children = body.children.filter((c) => c !== claudePane);
+
+// Test 2f/2g: Gemini's chat composer is a Quill editor inside <rich-textarea>, and its chat window carries the
+// layout class `lm-canvas-styling` — the canvas heuristic must not refuse the chat (it did: setText refused).
+const geminiWindow = new MockElement('DIV', '', 'chat-window center-input-layout lm-canvas-styling', {});
+const rich = new MockElement('RICH-TEXTAREA', '', 'text-input-field_textarea');
+const geminiComposer = new MockElement('DIV', '', 'ql-editor textarea new-input-ui', { contenteditable: 'true' });
+rich.append(geminiComposer);
+geminiWindow.append(rich);
+body.append(geminiWindow);
+assert.equal(context.WMB.isWritingBlock(geminiComposer), false, 'Test 2f: Gemini chat composer is not a writing block');
+assert.equal(context.WMB.isWritingBlock(canvasEditor), true, 'Test 2g: the canvas editor is still one');
+body.children = body.children.filter((c) => c !== geminiWindow);
 
 // Check that getComposer() still returns the chatComposer, NOT canvasEditor
 const selected = adapter.getComposer();

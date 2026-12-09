@@ -21,15 +21,18 @@ const TESTS = [
   'tests/test_registry.mjs',
   'tests/test_ws_client.mjs',
   'tests/test_ui_widget.mjs',
+  'tests/test_recorder.mjs',
   'tests/test_batch_calls.mjs',
   'tests/test_lifecycle.mjs',
   'tests/test_input_management.mjs',
   'tests/test_chatgpt_observer.mjs',
+  'tests/test_chatgpt_new_chat.mjs',
   'tests/test_loop_guard.mjs',
   'tests/test_writing_block.mjs',
   'tests/test_result_replay.mjs',
   'tests/test_delivery_audit.mjs',
   'tests/test_conversation_isolation.mjs',
+  'tests/test_halted_cycle.mjs',
 ];
 
 const TIMEOUT_MS = 180_000;

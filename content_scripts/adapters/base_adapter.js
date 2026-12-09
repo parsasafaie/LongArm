@@ -273,7 +273,12 @@
         if (remap(this.delivered)) sessionStorage.setItem(DELIVERED_KEY, JSON.stringify(Array.from(this.delivered).slice(-STORE_LIMIT)));
         if (remapTimes()) sessionStorage.setItem(EXECUTED_AT_KEY, JSON.stringify(Object.fromEntries(this.executedAt)));
       } catch { /* storage unavailable: the in-memory sets are updated anyway */ }
-      this.conversationAlias = { from, to };
+      // A chat can be adopted more than once before it settles (a new-chat token → ChatGPT's local draft id →
+      // the server id). Keep the ORIGINAL identity resolvable through the chain, or a request detected under
+      // the token would be refused once the final URL arrives.
+      this.conversationAlias = this.conversationAlias?.to === from
+        ? { from: this.conversationAlias.from, to }
+        : { from, to };
       if (this.newChatToken === from) this.newChatToken = null; // the real URL is the identity from now on
       this.persistNewChatToken();
     }
@@ -548,7 +553,14 @@
             const isRepeatTurnGuess = !baseline && isLiveTurn(messages, i, streaming) && !streaming && this.genSinceDelivery;
             const callIds = calls.map((call, n) => {
               let id = `${this.getMessageKey(element, i)}#${n}:${WMB.hash(JSON.stringify(call))}`;
-              if (!baseline && this.hasExecuted(id) && isRepeatTurnGuess) id = `${id}~r${this.deliveries}`;
+              if (!baseline && this.hasExecuted(id) && isRepeatTurnGuess) {
+                // A new USER TURN is the cycle boundary, plus one ordinary delivery. A HALTED answer does not
+                // count as a delivery (base_adapter.sendMessage), so a blocked call cannot look new again.
+                const repeatId = `${id}~t${this.turnStartedAt}~r${this.deliveries}`;
+                // Only a NEW repeat id is news; a repaint that keeps producing the same one is not.
+                if (!this.hasExecuted(repeatId)) this.debug?.('ok', 'Re-detected an already executed call: the repeat guard decides.');
+                id = repeatId;
+              }
               return id;
             });
             const primaryId = callIds[0];
@@ -734,7 +746,7 @@
      *   `conversation`: the conversation the message belongs to; it is not written when the page moved away ·
      *   `turn`: the user turn that asked; a result from an older turn is not written into a newer one
      */
-    async sendMessage(text, { autoSend = true, settleMs = 0, append = true, delivery = false, conversation = null, turn = null } = {}) {
+    async sendMessage(text, { autoSend = true, settleMs = 0, append = true, delivery = false, countDelivery = true, conversation = null, turn = null } = {}) {
       // A result belongs to the conversation that asked for it. Switching chats (or opening another one) while a
       // tool runs must not type the answer into whatever conversation is on screen now.
       if (!this.isSameConversation(conversation)) {
@@ -748,6 +760,7 @@
         return c && (!this.isWritingBlock || !this.isWritingBlock(c)) ? c : null;
       }, { timeout: 5000 });
       if (!composer || (typeof this.isWritingBlock === 'function' && this.isWritingBlock(composer))) {
+        WMB.log?.('error', `sendMessage: the chat text box was not found on ${this.name}`);
         return { ok: false, error: 'The main chat text box was not found (writing blocks strictly excluded to protect document).' };
       }
       // The conversation (or the user turn) may have changed while waiting for the text box.
@@ -771,11 +784,16 @@
       if (typeof this.isWritingBlock === 'function' && this.isWritingBlock(composer)) {
         return { ok: false, error: 'Target element is a writing block: aborting write operation.' };
       }
+      // The element the adapter picked, as the log shows it: a "could not write" is usually a wrong element.
+      WMB.log?.('debug', `sendMessage: composer <${String(composer.tagName ?? '').toLowerCase()}`
+        + ` class="${String(composer.className ?? '').slice(0, 60)}" testid="${composer.getAttribute?.('data-testid') ?? ''}"`
+        + ` editable=${composer.isContentEditable}> on ${this.name}`);
       // The user's draft is never thrown away. With autoSend the draft is restored right after the send;
       // with autoSend=false the result is staged BELOW the draft so neither is lost.
       const draft = append ? '' : (WMB.dom.getText(composer) || '').trim();
       const writeAppend = append || (Boolean(draft) && !autoSend);
       if (!(await WMB.dom.setText(composer, text, { append: writeAppend }))) {
+        WMB.log?.('error', `sendMessage: could not write into the text box on ${this.name}`);
         return { ok: false, error: 'Could not write into the text box.' };
       }
       // autoSend=false only STAGES the text: nothing has reached the chat yet, so the ledger must not say
@@ -804,16 +822,20 @@
       let sent = await attempt(settleMs ? 30_000 : 4000);
       if (!sent) sent = await attempt(4000); // second attempt (button / Enter)
       if (!sent && this.options.focusFallback && WMB.isBackground()) {
+        WMB.log?.('warn', `sendMessage: still not confirmed on ${this.name}, bringing the tab forward`);
         const token = await WMB.bg({ type: 'FOCUS_TAB' });
         await WMB.sleep(800);
         sent = await attempt(4000);
         if (token?.prev) WMB.bg({ type: 'RESTORE_FOCUS', prev: token.prev });
       }
+      WMB.log?.(sent ? 'info' : 'error', `sendMessage: ${sent ? 'confirmed' : 'NOT confirmed'} by ${this.name}`);
       if (sent) {
         this.awaitingSince = Date.now();
         // Delivery bookkeeping belongs to a CONFIRMED send, not to the text being written into the composer.
         if (delivery) {
-          this.deliveries += 1;
+          // A terminal (halted) answer does not open a new repeat slot: the call must stay blocked until a
+          // real user turn. Counting it is what let the same halted result be produced again and again.
+          if (countDelivery) this.deliveries += 1;
           this.lastDeliveryAt = Date.now();
           this.genSinceDelivery = false;
           this.msgsAtDelivery = this.getAssistantMessages().length;

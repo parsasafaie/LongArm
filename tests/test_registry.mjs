@@ -1,6 +1,6 @@
-// Tests for the ONE semantic repeat-guard (call_registry.js): identical calls are answered with the
-// previous result instead of running again, a real user send or a permission change clears it, and the
-// window is what expires it — all without a page.
+// Tests for the storage primitives of the repeat guard (call_registry.js): what it remembers, how the
+// window expires it, and how a real user send or a permission change clears it. The POLICY that reads
+// these (replay / hold / retry / halt) is covered by test_loop_guard.mjs.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
@@ -19,12 +19,12 @@ const key = registry.key('terminal', 'run_command', args);
 assert.equal(registry.repeats(key), 0, 'a fresh call has no repeats');
 assert.equal(registry.lastResult(key), null);
 
-// 2) The first run is recorded; the SECOND identical call is over the max and replays the result.
+// 2) The first run is recorded; the next identical call can be answered from that stored result.
 registry.record(key, { status: 'ok', text: 'Filesystem usage…' });
 assert.equal(registry.repeats(key), 1, 'one recorded run inside the window');
 assert.deepEqual(registry.lastResult(key), { status: 'ok', text: 'Filesystem usage…' });
 
-// 3) The replay itself counts: the count and the window move with it.
+// 3) The replay itself counts: the count moves, the window (at) does not.
 registry.bump(key);
 assert.equal(registry.repeats(key), 2, 'the replay was counted too');
 

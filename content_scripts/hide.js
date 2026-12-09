@@ -20,6 +20,11 @@
  * text may be split over several elements. Nothing is matched by a site selector, so a chat that changes its
  * markup needs no new code.
  *
+ * Cleaning is event-driven: a DOM change that can carry the protocol text (a result landing, a call completing)
+ * is examined at once — in the same microtask, before the page paints — while a whole-document sweep is only the
+ * safety net (on load, on focus, and now and then). Every other change costs a pass over the elements this module
+ * hid, never a walk of the conversation.
+ *
  * The module starts ENABLED: the setting only has to turn it off. Hiding must not depend on the extension
  * answering a state query — if that call fails, a page would silently keep showing the protocol.
  */
@@ -36,6 +41,7 @@
   const DISPLAY_ATTR = 'data-wmb-display';        // the inline display the site had, to put it back
   const CHIP_ATTR = 'data-wmb-chip';              // the compact line that stands in for a hidden result
   const DETAIL_ATTR = 'data-wmb-detail';          // the raw call/result text one line opens
+  const NOTICE_ATTR = 'data-wmb-notice';          // the divider that stands in for an instruction/reminder
   const HOST_ID = 'wmb-host';                     // the floating panel (its text is never touched)
 
   /**
@@ -86,11 +92,29 @@
    * reaches the cleanup too. The adapters load after this script, which is why this runs at scan time, not at
    * load — and why the fallbacks exist at all (the very first pass may run before they are registered).
    */
+  let selectorsSource; // rebuilt only when the adapter itself changes (it registers once, after this script)
   function refreshSelectors() {
-    const selectors = globalThis.WMB?.findAdapter?.(location.hostname)?.selectors ?? {};
+    const adapter = globalThis.WMB?.findAdapter?.(location.hostname) ?? null;
+    // An adapter may need to MARK its messages before any selector can see them (ChatGPT's current renderer
+    // carries the role only in a screen-reader heading). Cheap and idempotent; run before every pass.
+    try { adapter?.prime?.(); } catch { /* a broken marker never stops the cleanup */ }
+    if (adapter === selectorsSource) return;
+    const firstAdapter = selectorsSource === null && adapter !== null;
+    selectorsSource = adapter;
+    const selectors = adapter?.selectors ?? {};
     const withFallback = (fromAdapter, fallback) => [...new Set([...(fromAdapter ?? []), ...fallback])].join(',');
     ASSISTANT_SEL = withFallback(selectors.assistantMessages, ASSISTANT_FALLBACK);
     USER_SEL = withFallback(selectors.userMessages, USER_FALLBACK);
+    // hide.js is injected BEFORE the site adapters, so the first pass ran without them. On a renderer whose
+    // message markers are not the standard ones (ChatGPT's current DOM) that pass could only guess: it may
+    // have taken a wrapper holding SEVERAL messages, a screen-reader copy or a layout box. Those guesses are
+    // put back now that the markers are known, and the same text is hidden again with the real boundaries
+    // (this pass does it immediately; the scheduled pass catches anything it missed).
+    if (!firstAdapter) return;
+    for (const entry of [...notices]) restoreNotice(entry.targets[0] ?? entry.target);
+    for (const el of [...hiddenMessages]) restoreMessage(el);
+    for (const span of [...hiddenSpans]) unwrapSpan(span);
+    setTimeout(scan, 0);
   }
 
   /** The composer: a draft is never touched, whatever it holds. */
@@ -104,6 +128,7 @@
    * holds other messages, or the text box) never does.
    */
   const MESSAGE_SEL = [
+    '[data-wmb-cgpt-role]',
     '[data-message-author-role]',
     '[data-turn]',
     '[data-testid="user-message"]',
@@ -115,8 +140,10 @@
     '.ds-message',
   ].join(',');
 
-  /** Layout containers: never hidden, whatever the text inside them happens to be. */
-  const NEVER_HIDE_SEL = 'main, [role="main"], [role="log"], [role="feed"], [role="list"], #root, #app, #__next';
+  /** Layout containers: never hidden, whatever the text inside them happens to be. A virtual scroller is one of
+   *  them: it starts with its first message's text, and hiding it would erase the whole conversation. */
+  const NEVER_HIDE_SEL = 'main, [role="main"], [role="log"], [role="feed"], [role="list"], #root, #app, #__next, '
+    + 'infinite-scroller, .chat-history-scroll-container';
 
   /** What makes text a message instead of small print: a paragraph, a list, a table, a code block. A caption,
    *  a label or a button word never is one, and that difference is what tells a message from a block inside it. */
@@ -141,17 +168,55 @@
   const CALL_SHAPE = /^(?:json|code|copy code|copy)?\s*(?:```[a-z0-9_-]*\s*)?[{[]/i;
 
   /**
+   * The two protocol texts the panel sends on a user click (the pill's Instruction / Reminder buttons). They are
+   * the extension's own words too, so compact mode turns them into one divider instead of a wall of rules.
+   * Each needs its own stable phrase — a message that merely starts with «LongArm:» is never swallowed.
+   */
+  const NOTICES = [
+    { start: /^LongArm\s+reminder\s*:/i, need: /never say you cannot access tools/i, label: 'sent reminder' },
+    { start: /^LongArm\s*:\s*this chat has real tools/i, need: /never claim you cannot run tools/i, label: 'sent instructions' },
+  ];
+  /** Some pages put a tiny label in front of the user's own text ("You said "): only that over is tolerated. */
+  const NOTICE_LEAD = 32;
+
+  /**
+   * The notice a collapsed message is (the label its divider shows), or null. Pure, and shared by the plan and
+   * the DOM path — so what is hidden and what the divider says can never disagree.
+   * @param {string} flat
+   * @returns {{label:string}|null}
+   */
+  function noticeOf(flat) {
+    return noticeOfFlat(COLLAPSE(flat));
+  }
+
+  /** The same, for text already collapsed (the DOM path has it that way — no second pass over a long result). */
+  function noticeOfFlat(text) {
+    const at = text.search(/LongArm\b/i);
+    if (at < 0 || at > NOTICE_LEAD) return null;
+    const body = text.slice(at);
+    for (const notice of NOTICES) if (notice.start.test(body) && notice.need.test(body)) return notice;
+    return null;
+  }
+
+  /**
    * What of a message the extension wrote and the page must not show, as `[start, end)` ranges of the
    * whitespace-collapsed text. Pure, so it can be tested without a page. A result message hides WHOLE:
    * the note ("only the first call was run…") rides after its closing tag, and it is the extension's too.
+   * An instruction / reminder hides whole and leaves one divider (kind `notice`).
    * @param {string} text
-   * @returns {{start:number,end:number,kind:'result'}[]}
+   * @returns {{start:number,end:number,kind:'result'|'notice',label?:string}[]}
    */
   function planHiddenRanges(text) {
-    const flat = String(text ?? '').replace(/\s+/g, ' ').trim();
+    return planHiddenRangesFlat(COLLAPSE(text));
+  }
+
+  /** The plan for text that is already collapsed (textIndex produces exactly that form). */
+  function planHiddenRangesFlat(flat) {
     if (RESULT_START.test(flat) && RESULT_END.test(flat)) {
       return [{ start: 0, end: flat.length, kind: 'result' }];
     }
+    const notice = noticeOfFlat(flat);
+    if (notice) return [{ start: 0, end: flat.length, kind: 'notice', label: notice.label }];
     return [];
   }
 
@@ -171,8 +236,8 @@
    * to decide between hiding the whole message and hiding a part of it.
    */
   function isBridgeMessage(text) {
-    const flat = String(text ?? '').replace(/\s+/g, ' ').trim();
-    const ranges = planHiddenRanges(flat);
+    const flat = COLLAPSE(text);
+    const ranges = planHiddenRangesFlat(flat);
     if (ranges.length > 0 && !remainingText(flat, ranges).trim()) return true;
     // Gemini renders a result as `You said [MCP_RESULT …]…`: still the extension's own message. The adapters
     // use this to refuse to read a call out of a result (a result is data, never a new request).
@@ -392,6 +457,7 @@
         dom.insertNode(span);
       } catch { /* the DOM changed under us: the next scan retries */ }
     }
+    if (span.parentNode) { hiddenSpans.add(span); watchDisplay(span); }
   }
 
   /** The small print a bubble may carry around the message (a label, a button caption): it may ride along. */
@@ -461,7 +527,7 @@
     let el = node.parentElement;
     for (let depth = 0; el && depth < 6 && el !== document.body && el !== document.documentElement; depth += 1, el = el.parentElement) {
       if (el.id === HOST_ID) return null;
-      if (el.closest(`[${CHIP_ATTR}], [${DETAIL_ATTR}], ${NOT_TEXT_SEL}`)) return null;
+      if (el.closest(`[${CHIP_ATTR}], [${DETAIL_ATTR}], [${NOTICE_ATTR}], [${NOTICE_MESSAGE_ATTR}], ${NOT_TEXT_SEL}`)) return null;
       if (el.closest(USER_SEL)) return null; // the user's own text is never ours
       if (el.closest(EDITABLE_SEL) && !el.closest(`${MESSAGE_SEL}, ${ASSISTANT_SEL}, ${USER_SEL}`)) return null;
       if (el.closest('form') && !el.closest(`${MESSAGE_SEL}, ${ASSISTANT_SEL}, ${USER_SEL}`)) return null;
@@ -493,6 +559,8 @@
     try { target.setAttribute(DISPLAY_ATTR, JSON.stringify({ value: target.style.getPropertyValue('display'), priority: target.style.getPropertyPriority('display') })); } catch { /* noop */ }
     target.setAttribute(MESSAGE_ATTR, '1');
     target.style.setProperty('display', 'none', 'important');
+    hiddenMessages.add(target);
+    watchDisplay(target);
     return target;
   }
 
@@ -510,7 +578,8 @@
     + 'border-radius:8px;background:rgba(128,128,128,.06);font:12px/1.5 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;'
     + 'white-space:pre-wrap;word-break:break-word;max-height:320px;overflow:auto;direction:ltr;text-align:left;box-sizing:border-box';
   const STATUS_COLOR = {
-    ok: '#22c55e', error: '#ef4444', rejected: '#f59e0b', format_error: '#f59e0b',
+    ok: '#22c55e', error: '#ef4444', timeout: '#f97316', rejected: '#f59e0b', format_error: '#f59e0b',
+    deduplicated: '#f59e0b', halted: '#ef4444', no_result: '#94a3b8',
     running: '#60a5fa', stale: '#94a3b8',
   };
   /** A `running` line whose result never arrives stops claiming it is running (the queue's own bound is 10 min). */
@@ -519,6 +588,14 @@
   /** Result lines, and the `running` line each hidden call left behind, waiting for its result. */
   const chips = [];
   const pending = [];
+
+  /** The status word of a line once the call is over. `cancelled` is the protocol's `rejected`. */
+  const SETTLED_WORD = {
+    ok: 'ok', completed: 'ok', error: 'error', failed: 'error', timeout: 'timeout',
+    rejected: 'rejected', cancelled: 'rejected',
+    deduplicated: 'held', halted: 'halted', no_result: 'no result',
+  };
+  const slugOf = (value) => String(value ?? '').toLowerCase().replace(/[^a-z0-9]/g, '');
 
   /** A `server="…"` attribute of a result header (typographic quotes are tolerated, as everywhere else). */
   function headerAttr(header, name) {
@@ -594,8 +671,11 @@
 
   /**
    * One line and the detail it opens, inserted together before the hidden message — the line first, its own
-   * detail right after it — so every block of a batch expands independently.
+   * detail right after it — so every block of a batch expands independently. Both live inside their own
+   * column box: on a chat whose message row is a ROW flex container (Gemini), two separate siblings would sit
+   * side by side, and the detail would open to the RIGHT of the line instead of under it.
    */
+  const LINE_BOX_STYLE = 'display:flex;flex-direction:column;align-items:flex-start;min-width:0;max-width:100%';
   function addLine(target, { server, tool, status, color, show, hide, text, detailLabel, running = false }) {
     const detail = document.createElement('pre');
     detail.setAttribute(DETAIL_ATTR, '1');
@@ -604,25 +684,30 @@
     detail.append(text);
 
     const made = makeChip(detail, { server, tool, status, color, show, hide });
-    const line = { ...made, detail };
+    const box = document.createElement('div');
+    box.setAttribute('data-wmb-line', '1');
+    applyStyle(box, LINE_BOX_STYLE);
+    box.append(made.chip, detail);
+    const line = { ...made, detail, box };
     if (running) {
       line.animation = made.dot.animate?.(
         [{ opacity: 1 }, { opacity: 0.35 }, { opacity: 1 }],
         { duration: 1200, iterations: Infinity },
       );
     }
-    target.parentNode.insertBefore(line.chip, target);
-    target.parentNode.insertBefore(detail, target);
+    target.parentNode.insertBefore(box, target);
     return line;
   }
 
   /** A result's line: its status word only when it is not ok (the dot carries `ok`). */
   function addResultLine(header, body, target) {
     const status = headerAttr(header, 'status');
+    // Same words as a settled call line: deduplicated → held, halted → halted.
+    const word = status && status !== 'ok' ? (SETTLED_WORD[status] ?? status) : '';
     return addLine(target, {
       server: headerAttr(header, 'server'),
       tool: headerAttr(header, 'tool'),
-      status: status && status !== 'ok' ? status : '',
+      status: word,
       color: STATUS_COLOR[status] ?? STATUS_COLOR.stale,
       show: 'Show the full result',
       hide: 'Hide the result',
@@ -648,31 +733,299 @@
 
   /** The `running` line of this result, if its call is still waiting: exact names first, then the tool alone
    *  (a wrong server name is answered under the bridge's own name, with the requested tool). Only a call in the
-   *  same tree can be waiting for it. */
+   *  same tree can be waiting for it. A line that already settled says the outcome; a still-running one goes
+   *  first, so a finished line never steals the widget of a call of the same name. */
   function takePending(server, tool, resultTarget) {
-    const slug = (value) => String(value ?? '').toLowerCase().replace(/[^a-z0-9]/g, '');
     const root = (node) => { let at = node; while (at?.parentNode) at = at.parentNode; return at; };
     const tree = root(resultTarget);
     const waiting = (entry) => root(entry.target) === tree;
-    let at = pending.findIndex((entry) => waiting(entry) && slug(entry.server) === slug(server) && slug(entry.name) === slug(tool));
-    if (at === -1) at = pending.findIndex((entry) => waiting(entry) && slug(entry.name) === slug(tool));
-    if (at === -1 && slug(server) === 'bridge' && slug(tool) === 'listtools') {
-      at = pending.findIndex((entry) => waiting(entry) && slug(entry.server) === 'bridge');
+    const pick = (where) => {
+      for (const settled of [false, true]) {
+        const at = pending.findIndex((entry) => waiting(entry) && Boolean(entry.done) === settled && where(entry));
+        if (at !== -1) return at;
+      }
+      return -1;
+    };
+    let at = pick((entry) => slugOf(entry.server) === slugOf(server) && slugOf(entry.name) === slugOf(tool));
+    if (at === -1) at = pick((entry) => slugOf(entry.name) === slugOf(tool));
+    if (at === -1 && slugOf(server) === 'bridge' && slugOf(tool) === 'listtools') {
+      at = pick((entry) => slugOf(entry.server) === 'bridge');
     }
     if (at === -1) return;
     const [entry] = pending.splice(at, 1);
     entry.animation?.cancel();
-    entry.chip.remove();
-    entry.detail.remove();
+    removeLine(entry);
+  }
+
+  // ───────────────────────── The divider of an instruction / reminder ─────────────────────────
+  // A protocol text is the extension's own words, not the conversation: in compact mode it becomes one quiet
+  // line — two rules reaching for the edges and a centred label, like `──── sent reminder ────` — so the chat
+  // stays readable while the AI still receives the full text.
+
+  const NOTICE_STYLE = 'display:flex;align-items:center;gap:12px;width:100%;max-width:100%;box-sizing:border-box;'
+    + 'margin:14px 0;padding:0 6px;user-select:none;direction:ltr';
+  // The rules fade toward the page edges and stay solid beside the label: `──── sent reminder ────`.
+  // `currentColor` + a moderate opacity keeps the label and the rules readable on a light AND on a dark chat,
+  // in the chat's own text colour, without competing with the messages themselves.
+  const NOTICE_RULE_START = 'flex:1 1 0;height:1px;min-width:24px;border-radius:999px;opacity:.45;'
+    + 'background:linear-gradient(90deg,transparent,currentColor)';
+  const NOTICE_RULE_END = 'flex:1 1 0;height:1px;min-width:24px;border-radius:999px;opacity:.45;'
+    + 'background:linear-gradient(90deg,currentColor,transparent)';
+  const NOTICE_LABEL_STYLE = 'flex:none;white-space:nowrap;'
+    + 'font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;font-weight:600;line-height:1.4;'
+    + 'letter-spacing:.12em;text-transform:uppercase;color:inherit;opacity:.65';
+
+  const NOTICE_MESSAGE_ATTR = 'data-wmb-notice-message'; // the message element a divider replaced
+  const NOTICE_DISPLAY_ATTR = 'data-wmb-notice-display'; // the inline display it had (survives a reload)
+
+  /**
+   * One divider per notice message. The message itself is hidden (display:none, like every protocol text) and
+   * the divider goes right before it, INSIDE the turn wrapper — so it is drawn on the chat background, at the
+   * message's own place. A sibling of the TURN was tried first: on ChatGPT's virtualized list it left the flow
+   * and drew a page-wide line above the conversation.
+   * An entry can stand for several copies of the SAME message: while a turn is still streaming the site may
+   * render the sent text twice (its own copy plus the committed one). One divider covers them all; the copies
+   * are restored together, and when one goes the divider stays with the one the site still keeps.
+   */
+  const notices = [];
+
+  /**
+   * The message element a notice replaces: the nearest message-level element whose own text IS the notice.
+   * A wrapper that carries other content is never chosen (that would swallow the conversation).
+   * Finding it is only half: the divider is placed by the climb below, because a site may nest its message
+   * marker INSIDE the visual bubble (Claude's `[data-testid=user-message]` lives inside the blue bubble), and
+   * inserting before the marker would leave the divider inside that bubble.
+   */
+  function noticeHost(el) {
+    let host = el;
+    for (let at = el; at && at !== document.body && at !== document.documentElement; at = at.parentElement) {
+      if (!at.matches?.(MESSAGE_SEL) && !at.matches?.(ASSISTANT_SEL)) continue;
+      // A virtual-scroller / layout wrapper can start with the same text as its first message (Gemini's
+      // `infinite-scroller` does once the instruction is the first turn). It is never one notice: hiding it
+      // would erase the whole conversation. Nested copies of the same bubble (ChatGPT's repeated
+      // `group/user-message` classes) still contain the marker, so they are not "another message".
+      if (holdsAnotherMessage(at, el)) continue;
+      if (noticeOfFlat(COLLAPSE(at.textContent))) { host = at; break; }
+    }
+    // A turn the site has not committed yet (a chat still streaming) carries no marker at all: the text sits
+    // inside the site's own bubble. Climb the way a hidden message does and take the child of the outermost
+    // wrapper that holds only this text, so the bubble goes with the message and the divider lands on the
+    // turn background — never inside the bubble, which is exactly what a bare `el` fallback left behind.
+    const outer = messageElement(host);
+    if (outer === host) return host;
+    let target = host;
+    while (target.parentElement && target.parentElement !== outer) target = target.parentElement;
+    return target;
+  }
+
+  /** Are two result bodies the same result? A preview/excerpt of a result is CONTAINED in the full body. */
+  function sameBody(a, b) {
+    if (a === b) return true;
+    const [short, long] = a.length <= b.length ? [a, b] : [b, a];
+    return short.length >= 40 && long.includes(short);
+  }
+
+  /** Are two elements parts of the SAME message? (A message hidden in two steps must not count a result twice.) */
+  function sameMessage(a, b) {
+    if (!a || !b) return false;
+    if (a === b || a.contains?.(b) || b.contains?.(a)) return true;
+    try {
+      const any = `${MESSAGE_SEL}, ${ASSISTANT_SEL}, ${USER_SEL}`;
+      const ma = a.closest?.(any);
+      return Boolean(ma && ma === b.closest?.(any));
+    } catch { return false; }
+  }
+
+  /** Do two notice targets stand for the same place in the conversation — no other message between them?
+   *  Two real sends always have a reply (or another turn) in between; two copies of one send sit together.
+   *  One target containing the other counts only when it is a pure wrapper: a container that holds several
+   *  messages (Claude's transcript wrapper) merely STARTS with the message's text, and merging it hid the chat. */
+  function samePlace(a, b) {
+    if (a === b) return true;
+    if (a.contains?.(b) || b.contains?.(a)) {
+      const [outer, inner] = a.contains?.(b) ? [a, b] : [b, a];
+      return COLLAPSE(outer.textContent).length - COLLAPSE(inner.textContent).length <= CHROME_CHARS;
+    }
+    let range;
+    try {
+      // Order the nodes: a range built backwards would collapse and see nothing between them.
+      const first = (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING) ? a : b;
+      const second = first === a ? b : a;
+      range = document.createRange();
+      range.setStartAfter(first);
+      range.setEndBefore(second);
+    } catch { return false; } // different trees, or the nodes moved: never assume they are one message
+    for (const other of document.querySelectorAll?.(`${MESSAGE_SEL}, ${ASSISTANT_SEL}, ${USER_SEL}`) ?? []) {
+      if (other === a || other === b || other.contains(a) || other.contains(b)) continue;
+      try { if (range.intersectsNode(other)) return false; } catch { /* node went away */ }
+    }
+    return true;
+  }
+
+  /** Hides one message a divider stands for, remembering its previous display for a full restore. */
+  function hideNoticeTarget(entry, target) {
+    try {
+      target.setAttribute(NOTICE_DISPLAY_ATTR, JSON.stringify({
+        value: target.style.getPropertyValue('display'),
+        priority: target.style.getPropertyPriority('display'),
+      }));
+    } catch { /* noop */ }
+    target.setAttribute(NOTICE_MESSAGE_ATTR, '1');
+    target.style.setProperty('display', 'none', 'important');
+    watchDisplay(target);
+    dirtyHidden.delete(target);
+    if (!entry.targets.includes(target)) entry.targets.push(target);
+  }
+
+  /** The entry a hidden notice copy belongs to, if any. */
+  function noticeEntryOf(el) {
+    return notices.find((entry) => entry.targets.includes(el)) ?? null;
+  }
+
+  /** The divider that stands in for a hidden instruction / reminder, in the turn background. */
+  function addNoticeLine(target, label) {
+    const existing = notices.find((entry) => entry.targets.includes(target)
+      || (entry.label === label && entry.targets.some((other) => other.isConnected !== false && samePlace(other, target))));
+    if (existing) { // another copy of the very same message: one divider covers it, never a second one
+      hideNoticeTarget(existing, target);
+      return;
+    }
+    const parent = target.parentElement;
+    if (!parent) return;
+    const line = document.createElement('div');
+    line.setAttribute(NOTICE_ATTR, '1');
+    line.setAttribute('role', 'separator');
+    applyStyle(line, NOTICE_STYLE);
+    const rule = (css) => { const el = document.createElement('div'); applyStyle(el, css); return el; };
+    const text = document.createElement('span');
+    applyStyle(text, NOTICE_LABEL_STYLE);
+    text.append(label);
+    line.append(rule(NOTICE_RULE_START), text, rule(NOTICE_RULE_END));
+    // The message goes; the divider takes its place in the SAME parent (the turn), so the page's layout —
+    // a virtualized list included — keeps it where the message was.
+    const entry = { el: line, label, target, targets: [] };
+    hideNoticeTarget(entry, target);
+    parent.insertBefore(line, target);
+    notices.push(entry);
+  }
+
+  /** Puts one hidden copy back exactly as it was: visible again, its marker and its saved display dropped. */
+  function restoreNoticeTarget(el) {
+    let saved = null;
+    try { saved = JSON.parse(el.getAttribute(NOTICE_DISPLAY_ATTR) ?? 'null'); } catch { /* no saved value */ }
+    if (saved?.value) el.style.setProperty('display', saved.value, saved.priority || undefined);
+    else el.style.removeProperty('display');
+    el.removeAttribute(NOTICE_MESSAGE_ATTR);
+    el.removeAttribute(NOTICE_DISPLAY_ATTR);
+    dirtyHidden.delete(el);
+    unwatchDisplay(el);
+  }
+
+  /** Puts a notice message back exactly as it was: visible again, divider gone (every copy of it). */
+  function restoreNotice(el) {
+    const entry = noticeEntryOf(el);
+    if (!entry) { restoreNoticeTarget(el); return; }
+    for (const target of entry.targets) restoreNoticeTarget(target);
+    entry.el.remove();
+    notices.splice(notices.indexOf(entry), 1);
+  }
+
+  /** Keeps a divider with its message: gone when the message goes, back in place when the site dropped it.
+   *  A message that leaves the DOM for a moment (virtualized list) keeps its entry: the divider comes back
+   *  with the message instead of leaving it hidden and unlabelled.
+   *  `verifyText` re-reads every notice (the sweep); otherwise only one whose text mutated is re-checked. */
+  function pruneNotices(verifyText = false) {
+    for (let i = notices.length - 1; i >= 0; i -= 1) {
+      const entry = notices[i];
+      // The copy list is NOT rewritten: a detached copy may be re-inserted by a virtualized list, and the entry
+      // must still know about it when it comes back.
+      const live = entry.targets.filter((target) => target.isConnected !== false && target.parentNode);
+      if (!live.length) {
+        entry.el.remove(); // the divider waits with the entry for a message that may be re-inserted
+        continue;
+      }
+      if (live.some((target) => (verifyText || dirtyHidden.has(target))
+        && !noticeOfFlat(COLLAPSE(target.textContent ?? '')))) {
+        restoreNotice(live[0]); // the site reused the message for an unrelated reply
+        continue;
+      }
+      // The divider lives with the first copy the site still keeps, right before it — so when the streaming
+      // copy goes and the committed one stays, the divider moves with the message instead of vanishing. If the
+      // message sits inside one of our own hidden wrappers, the divider goes before that wrapper (visible).
+      const primary = live[0];
+      const anchor = hiddenAncestorOf(primary) ?? primary;
+      if (entry.target !== primary || entry.el.parentNode !== anchor.parentNode) {
+        entry.target = primary;
+        anchor.parentNode?.insertBefore(entry.el, anchor);
+      }
+      for (const target of entry.targets) {
+        if (target.style.getPropertyValue('display') !== 'none') target.style.setProperty('display', 'none', 'important');
+      }
+    }
+  }
+
+  /**
+   * A site that copies a whole turn (Claude's virtualized rows) copies our line and divider with it. A copy has
+   * no entry behind it: it can say nothing true, and leaving it behind showed the same "sent instructions" three
+   * times. Only the entry that created a node owns it; everything else is debris.
+   */
+  function pruneForeign() {
+    const boxes = new Set();
+    const nodes = new Set();
+    for (const entry of [...chips, ...pending]) {
+      if (entry.box) boxes.add(entry.box);
+      if (entry.chip) nodes.add(entry.chip);
+      if (entry.detail) nodes.add(entry.detail);
+    }
+    for (const el of document.querySelectorAll?.(`[data-wmb-line]`) ?? []) {
+      if (!boxes.has(el) || !el.querySelector?.(`[${CHIP_ATTR}], [${DETAIL_ATTR}]`)) el.remove();
+    }
+    for (const el of document.querySelectorAll?.(`[${CHIP_ATTR}], [${DETAIL_ATTR}]`) ?? []) {
+      if (!nodes.has(el)) el.remove();
+    }
+    const dividers = new Set(notices.map((entry) => entry.el));
+    for (const el of document.querySelectorAll?.(`[${NOTICE_ATTR}]`) ?? []) {
+      if (!dividers.has(el)) el.remove();
+    }
   }
 
   /** A batch result is several blocks in one message: one line (with its own detail) per block. */
   function addResultChips(target, text) {
     if (!target.parentNode) return;
+    // The same result can sit twice in one message's text: a long result is attached as a FILE too, and the site
+    // previews that file inside the message (Claude does). The preview is the same block with an excerpt body,
+    // so two bodies where one CONTAINS the other are one result — one line, and the full copy is kept.
+    const groups = [];
     for (const match of String(text).matchAll(RESULT_BLOCK)) {
-      takePending(headerAttr(match[1], 'server'), headerAttr(match[1], 'tool'), target);
-      const line = addResultLine(match[1], match[2].trim(), target);
-      chips.push({ chip: line.chip, detail: line.detail, target });
+      const header = match[1];
+      const body = String(match[2]).trim();
+      const key = COLLAPSE(body);
+      const same = groups.find((group) => group.header === header && sameBody(group.key, key));
+      if (same) {
+        if (key.length > same.key.length) { same.body = body; same.key = key; }
+        continue;
+      }
+      groups.push({ header, body, key });
+    }
+    for (const group of groups) {
+      const server = headerAttr(group.header, 'server');
+      const tool = headerAttr(group.header, 'tool');
+      // The same message can be hidden in two steps (a site may split one result across blocks): the second
+      // block must not add a second line for a result this message already has. The line keeps the LONGEST
+      // copy, because the first one may be a truncated file preview.
+      const at = chips.findIndex((entry) => entry.server === server && entry.tool === tool && entry.bodyKey
+        && sameMessage(entry.target, target) && sameBody(entry.bodyKey, group.key));
+      if (at !== -1) {
+        const entry = chips[at];
+        if (group.key.length > entry.bodyKey.length) {
+          entry.detail.replaceChildren(group.body || '(the result was empty)');
+          entry.bodyKey = group.key;
+        }
+        continue;
+      }
+      takePending(server, tool, target);
+      const line = addResultLine(group.header, group.body, target);
+      chips.push({ box: line.box, chip: line.chip, detail: line.detail, target, server, tool, bodyKey: group.key });
     }
   }
 
@@ -685,46 +1038,77 @@
       if (seen.has(key)) continue; // the same call seen through two text nodes of one element
       seen.add(key);
       const line = addCallLine(call, target);
-      pending.push({ ...line, target, server: call.server, name: call.name, at: Date.now() });
+      pending.push({ ...line, target, server: call.server, name: call.name, at: Date.now(), done: false });
     }
   }
 
-  /** Put a line's two nodes back before its message, in order (the site may have dropped one of them). */
-  function placeLine(line) {
-    line.chip.remove();
-    line.detail.remove();
-    line.target.parentNode.insertBefore(line.chip, line.target);
-    line.target.parentNode.insertBefore(line.detail, line.target);
+  /** Our own hidden elements around `el` (the turn a message was hidden inside); null when there is none. */
+  function hiddenAncestorOf(el) {
+    let found = null;
+    for (let at = el?.parentElement; at && at !== document.body && at !== document.documentElement; at = at.parentElement) {
+      if (at.hasAttribute?.(MESSAGE_ATTR) || at.hasAttribute?.(NOTICE_MESSAGE_ATTR)) found = at; // the outermost
+    }
+    return found;
   }
 
-  /** A line whose message is gone must not keep claiming anything; one the site dropped goes back in place. */
+  /** Takes a line's nodes out of the page (the entry itself may stay: see pruneChips). The box takes the chip
+   *  and the detail with it; only a legacy entry without one is removed node by node. */
+  function removeLine(line) {
+    if (line.box) line.box.remove();
+    else { line.chip.remove(); line.detail.remove(); }
+  }
+
+  /** Put a line's nodes back before its message (the site may have dropped them). A line
+   *  inside one of our OWN hidden wrappers is invisible (Claude hides the whole turn when its message is
+   *  replaced): the line is lifted out, before that wrapper, and keeps pointing there. */
+  function placeLine(line) {
+    removeLine(line);
+    const hidden = hiddenAncestorOf(line.target);
+    if (hidden) line.target = hidden;
+    const anchor = line.target;
+    if (!anchor.parentNode) return;
+    anchor.parentNode.insertBefore(line.box ?? line.chip, anchor);
+    if (!line.box) anchor.parentNode.insertBefore(line.detail, anchor);
+  }
+
+  /** A line whose message is gone must not keep claiming anything; one the site dropped goes back in place.
+   *  A RESULT entry is KEPT when its message leaves the DOM: a virtualized chat (Claude) detaches a hidden turn
+   *  and re-inserts the very same node later — with our markers still on it, so the scan would skip it and the
+   *  message would stay hidden with no line. The entry waits and places the line again on re-attach. */
   function pruneChips() {
     for (let i = chips.length - 1; i >= 0; i -= 1) {
       const line = chips[i];
       if (!line.target.parentNode) {
-        line.chip.remove();
-        line.detail.remove();
-        chips.splice(i, 1);
-      } else if (!line.chip.parentNode || !line.detail.parentNode) {
-        placeLine(line); // the site re-rendered the message but dropped the line
+        removeLine(line);
+        continue; // the message may come back (virtualized list): the line returns with it
+      }
+      if (!line.box?.parentNode || hiddenAncestorOf(line.target)) {
+        placeLine(line); // the site re-rendered the message but dropped the line, or hid the turn around it
       }
     }
+    let latest = null;
+    let latestKnown = false;
+    const newest = () => {
+      if (!latestKnown) { latestKnown = true; latest = lastMessage(); }
+      return latest;
+    };
     for (let i = pending.length - 1; i >= 0; i -= 1) {
       const entry = pending[i];
       if (!entry.target.parentNode) {
         entry.animation?.cancel();
-        entry.chip.remove();
-        entry.detail.remove();
+        removeLine(entry);
         pending.splice(i, 1);
         continue;
       }
-      if (!entry.chip.parentNode || !entry.detail.parentNode) placeLine(entry);
+      if (!entry.box?.parentNode || hiddenAncestorOf(entry.target)) placeLine(entry);
+      // A line that already says how the call ended is history, like a result line: it stays (and keeps its
+      // status) even after newer messages arrive. Only a line still claiming `running` is withdrawn.
+      if (entry.done) continue;
       // A call that is no longer the newest thing on the page is history (the chat finished rendering, or the
       // user moved on): keeping its `running` line would be a lie. The result's own line stands on its own.
-      if (!isLatestMessage(entry.target)) {
+      if (!isLatestMessage(entry.target, newest())) {
         entry.animation?.cancel();
-        entry.chip.remove();
-        entry.detail.remove();
+        removeLine(entry);
         pending.splice(i, 1);
         continue;
       }
@@ -737,29 +1121,59 @@
     }
   }
 
+  /**
+   * The lines that belong to the message `element` lives in. A batch may render one call per block: the bridge
+   * reports the first block, but every block of that reply belongs to the same message.
+   */
+  function inMessageOf(element) {
+    const root = element?.__raw ?? element; // ChatGPT's Proxy (see running())
+    if (!root) return () => false;
+    const messageOf = (node) => node.closest?.(`${MESSAGE_SEL}, ${ASSISTANT_SEL}`) ?? node;
+    const message = messageOf(root);
+    return (entry) => entry.target === root || root.contains(entry.target) || entry.target.contains(root)
+      || (message !== root && messageOf(entry.target) === message);
+  }
+
   /** The bridge will not deliver a result for this call (ignored, or delivery failed): the `running` line must
    *  not linger. With a call, only that call's line goes; without, every running line of this message.
    *  Called by core_bridge on the paths that produce no result. */
   function dropped(element, call = null) {
-    const root = element?.__raw ?? element; // ChatGPT's Proxy (see running())
-    if (!root) return;
-    const slug = (value) => String(value ?? '').toLowerCase().replace(/[^a-z0-9]/g, '');
-    // A batch may render one call per block: the bridge reports the first block, but every block of that reply
-    // belongs to the same message — its line must be withdrawn too.
-    const messageOf = (node) => node.closest?.(`${MESSAGE_SEL}, ${ASSISTANT_SEL}`) ?? node;
-    const message = messageOf(root);
-    const inMessage = (entry) => entry.target === root || root.contains(entry.target) || entry.target.contains(root)
-      || (message !== root && messageOf(entry.target) === message);
+    const inMessage = inMessageOf(element);
     const wanted = call
-      ? (entry) => slug(entry.server) === slug(call.server) && slug(entry.name) === slug(call.name)
+      ? (entry) => slugOf(entry.server) === slugOf(call.server) && slugOf(entry.name) === slugOf(call.name)
       : () => true;
     for (let i = pending.length - 1; i >= 0; i -= 1) {
       const entry = pending[i];
       if (!inMessage(entry) || !wanted(entry)) continue;
       entry.animation?.cancel();
-      entry.chip.remove();
-      entry.detail.remove();
+      removeLine(entry);
       pending.splice(i, 1);
+    }
+  }
+
+  /**
+   * The call is OVER: its `running` line must say how it ended. The result's own line takes over whenever the
+   * result message is hidden (that is `takePending`); this is what keeps the widget honest when it is not — a
+   * staged result (`autoSend` off), a site that swallowed the message, a result the cleanup could not hide.
+   * Without it such a line sits on `running` until the 10-minute floor, which is not what happened.
+   * Called by core_bridge as soon as a call's execution is terminal (before delivery), with the protocol
+   * status; `call: null` settles every line of the message that no execution accounted for.
+   * @param {Element} element the message the call was detected in (the same one given to running())
+   * @param {{server?:string,name?:string}|null} call
+   * @param {'ok'|'error'|'timeout'|'rejected'|'deduplicated'|'halted'|'no_result'|'cancelled'} status
+   */
+  function settled(element, call, status) {
+    if (!enabled) return;
+    const inMessage = inMessageOf(element);
+    const word = SETTLED_WORD[status] ?? String(status ?? 'done');
+    const color = STATUS_COLOR[status] ?? STATUS_COLOR[word] ?? STATUS_COLOR.stale;
+    for (const entry of pending) {
+      if (entry.done || !inMessage(entry)) continue;
+      if (call && (slugOf(entry.server) !== slugOf(call.server) || slugOf(entry.name) !== slugOf(call.name))) continue;
+      entry.done = true;
+      entry.animation?.cancel();
+      entry.dot.style.setProperty('color', color);
+      entry.setWord(word);
     }
   }
 
@@ -770,8 +1184,7 @@
         const entry = list[i];
         if (entry.target !== target && !target.contains(entry.target) && !entry.target.contains(target)) continue;
         entry.animation?.cancel();
-        entry.chip.remove();
-        entry.detail.remove();
+        removeLine(entry);
         list.splice(i, 1);
       }
     }
@@ -785,16 +1198,90 @@
     else el.style.removeProperty('display');
     el.removeAttribute(MESSAGE_ATTR);
     el.removeAttribute(DISPLAY_ATTR);
+    hiddenMessages.delete(el);
+    dirtyHidden.delete(el);
+    unwatchDisplay(el);
     forgetLines(el);
   }
 
   /** Takes one of our hidden spans out again, putting its content back in place. */
   function unwrapSpan(span) {
     const parent = span.parentNode;
+    hiddenSpans.delete(span);
+    dirtyHidden.delete(span);
+    unwatchDisplay(span);
     if (!parent) return;
     while (span.firstChild) parent.insertBefore(span.firstChild, span);
     parent.removeChild(span);
     parent.normalize?.(); // the two halves of a text node become one again
+  }
+
+  /** Elements this instance hides; `dirtyHidden` holds the few whose text mutated since the last pass. */
+  const hiddenMessages = new Set();
+  const hiddenSpans = new Set();
+  const dirtyHidden = new Set();
+  /** Messages whose call is still streaming in (a marker was seen, nothing was hideable yet). */
+  const watched = new Set();
+  const dirtyWatched = new Set();
+  const BRIDGE_TEXT = /mcp_call|MCP_RESULT/;
+
+  /**
+   * A site that re-renders its chat wipes the inline `display` of what we hid (React owns that attribute). Watching
+   * only OUR elements catches it at once, without looking at every style change of the page.
+   */
+  let styleObserver = null;
+  function ensureStyleObserver() {
+    if (styleObserver || typeof MutationObserver === 'undefined') return;
+    styleObserver = new MutationObserver((records) => {
+      for (const record of records) {
+        const el = record.target;
+        if (el.style?.getPropertyValue('display') === 'none') continue; // our own write, or still hidden
+        if (hiddenMessages.has(el)) repairMessage(el, true);
+        else if (hiddenSpans.has(el)) repairSpan(el, true);
+        else if (notices.some((entry) => entry.targets.includes(el))) repairNoticeMessage(el);
+      }
+    });
+  }
+  function watchDisplay(el) {
+    ensureStyleObserver();
+    try { styleObserver?.observe(el, { attributes: true, attributeFilter: ['style'] }); } catch { /* noop */ }
+  }
+  function unwatchDisplay(el) {
+    try { styleObserver?.unobserve?.(el); } catch { /* noop */ }
+  }
+
+  /** Re-hides one message, or puts it back when the site reused it for different text. */
+  function repairMessage(el, verifyText) {
+    if (el.isConnected === false) { restoreMessage(el); return; }
+    if (verifyText && !BRIDGE_TEXT.test(el.textContent ?? '')) { restoreMessage(el); return; }
+    if (el.style.getPropertyValue('display') !== 'none') el.style.setProperty('display', 'none', 'important');
+  }
+
+  /** The same for a part of a message, hidden as a <span>. */
+  function repairSpan(span, verifyText) {
+    if (span.isConnected === false) { unwrapSpan(span); return; }
+    if (verifyText && !BRIDGE_TEXT.test(span.textContent ?? '')) { unwrapSpan(span); return; }
+    if (span.style.getPropertyValue('display') !== 'none') span.style.setProperty('display', 'none', 'important');
+  }
+
+  /** A notice message stays replaced only while its own text is still a protocol text. */
+  function repairNoticeMessage(target) {
+    if (target.isConnected === false || !noticeOfFlat(COLLAPSE(target.textContent ?? ''))) { restoreNotice(target); return; }
+    if (target.style.getPropertyValue('display') !== 'none') target.style.setProperty('display', 'none', 'important');
+  }
+
+  /** Hidden elements a previous copy of this script left behind (an extension reload): the sweep adopts them. */
+  function adoptForeign() {
+    for (const el of document.querySelectorAll?.(`[${MESSAGE_ATTR}]`) ?? []) {
+      if (hiddenMessages.has(el)) continue;
+      hiddenMessages.add(el);
+      watchDisplay(el);
+    }
+    for (const span of document.querySelectorAll?.(`[${HIDDEN_ATTR}]`) ?? []) {
+      if (hiddenSpans.has(span)) continue;
+      hiddenSpans.add(span);
+      watchDisplay(span);
+    }
   }
 
   /**
@@ -803,19 +1290,12 @@
    * history prepended). Without this, a wiped element shows the raw protocol again, and a reused one keeps an
    * unrelated answer hidden forever — the compact line would be hiding the chat, not the bridge's text.
    * So: no marker left → the element comes back; marker still there → it is hidden again.
+   * Runs over OUR elements only (a handful, not the whole document); only one whose subtree mutated is re-read,
+   * because nothing else can have replaced its text.
    */
-  function maintainHidden() {
-    for (const el of document.querySelectorAll?.(`[${MESSAGE_ATTR}]`) ?? []) {
-      if (!/mcp_call|MCP_RESULT/.test(el.textContent ?? '')) { restoreMessage(el); continue; }
-      if (el.style.getPropertyValue('display') !== 'none') el.style.setProperty('display', 'none', 'important');
-    }
-    // An inline call is hidden as a span INSIDE a visible message; it needs the same repair: a wiped display must
-    // not leave the JSON on screen (the scan skips its own spans), and a span whose text was replaced must not keep
-    // unrelated content hidden.
-    for (const span of document.querySelectorAll?.(`[${HIDDEN_ATTR}]`) ?? []) {
-      if (!/mcp_call|MCP_RESULT/.test(span.textContent ?? '')) { unwrapSpan(span); continue; }
-      if (span.style.getPropertyValue('display') !== 'none') span.style.setProperty('display', 'none', 'important');
-    }
+  function maintainHidden(verifyText = false) {
+    for (const el of hiddenMessages) repairMessage(el, verifyText || dirtyHidden.has(el));
+    for (const span of hiddenSpans) repairSpan(span, verifyText || dirtyHidden.has(span));
   }
 
   // ───────────────────────── Applying the plan ─────────────────────────
@@ -824,6 +1304,10 @@
   function applyHidden({ el, index, ranges, call }) {
     // A pure call has no partial plan: its whole text is generated and disappears like a result.
     if (call || !remainingText(index.text, ranges).trim()) {
+      const notice = ranges.find((range) => range.kind === 'notice');
+      // A notice keeps its message element in flow and replaces its body: the page's own layout (and its
+      // virtualized list) then keeps the divider where the message was.
+      if (notice) { addNoticeLine(noticeHost(el), notice.label); return; }
       const target = hideMessage(el);
       if (target && !call) addResultChips(target, index.text);
       return;
@@ -868,7 +1352,7 @@
       lines.set(line, list);
     };
     for (const node of nodes) {
-      if (node.parentElement?.closest(`[${CHIP_ATTR}], [${DETAIL_ATTR}]`)) continue;
+      if (node.parentElement?.closest(`[${CHIP_ATTR}], [${DETAIL_ATTR}], [${NOTICE_ATTR}], [${NOTICE_MESSAGE_ATTR}]`)) continue;
       const wrapped = node.parentElement?.closest(`[${HIDDEN_ATTR}]`);
       const found = wrapped ? null : findTarget(node);
       if (!found) {
@@ -892,15 +1376,25 @@
   }
 
   /**
-   * Is this the newest message on the page? A call that is no longer the newest has been answered or the user
-   * moved on; a `running` line left for it would be a lie. (Whether a call is running at all is decided by
-   * core_bridge, which reports its own detections — see `running()`.)
+   * The newest message on the page, in document order. One lookup per upkeep pass (not one per line): a call that
+   * is no longer the newest has been answered or the user moved on, and its `running` line would be a lie.
+   * (Whether a call is running at all is decided by core_bridge, which reports its own detections — see `running()`.)
    */
-  function isLatestMessage(el) {
+  function lastMessage() {
+    const all = document.querySelectorAll?.(`${MESSAGE_SEL}, ${ASSISTANT_SEL}, ${USER_SEL}`) ?? [];
+    for (let i = all.length - 1; i >= 0; i -= 1) if (all[i].isConnected !== false) return all[i];
+    return null;
+  }
+
+  /** Is this element (or the turn holding it) still the newest thing? No newest message at all counts as yes. */
+  function isLatestMessage(el, latest) {
+    if (latest) return latest === el || el.contains(latest);
+    // No message list to compare against (a page without messages, or a tree that cannot be queried): walk out
+    // from the element and look at what follows it, level by level.
     const anyMessage = `${MESSAGE_SEL}, ${ASSISTANT_SEL}, ${USER_SEL}`;
     for (let at = el; at && at !== document.body && at !== document.documentElement; at = at.parentElement) {
       for (let sibling = at.nextElementSibling; sibling; sibling = sibling.nextElementSibling) {
-        if (sibling.matches(anyMessage) || sibling.querySelector(anyMessage)) return false;
+        if (sibling.matches?.(anyMessage) || sibling.querySelector?.(anyMessage)) return false;
       }
     }
     return true;
@@ -918,14 +1412,26 @@
   let onBlocked = null;
   let lastBlockedReport = 0;
 
+  /** How many message elements this element is or holds: a message holds one, a layout wrapper holds several. */
+  function messageCount(el) {
+    try {
+      const any = `${MESSAGE_SEL}, ${ASSISTANT_SEL}, ${USER_SEL}`;
+      return (el.matches?.(any) ? 1 : 0) + el.querySelectorAll(any).length;
+    } catch { return 0; }
+  }
+
   function findTarget(node) {
     let el = node.parentElement;
     climbExhausted = false;
+    // A marker never climbs beyond the message it lives in. A layout wrapper that merely CONTAINS an older
+    // instruction message must never be taken for one: Claude's transcript wrapper starts with the first
+    // message's text, and climbing into it hid the whole conversation.
+    const scope = el?.closest?.(`${MESSAGE_SEL}, ${ASSISTANT_SEL}, ${USER_SEL}`) ?? null;
     while (el && el !== document.body && el !== document.documentElement) {
       if (el.id === HOST_ID) return null;
       // Our own lines carry the call's text (`mcp_call` in the detail). They are never messages: scanning them
       // would hide them and add another line — a loop that grew the chat without end.
-      if (el.closest(`[${CHIP_ATTR}], [${DETAIL_ATTR}], ${NOT_TEXT_SEL}`)) return null;
+      if (el.closest(`[${CHIP_ATTR}], [${DETAIL_ATTR}], [${NOTICE_ATTR}], [${NOTICE_MESSAGE_ATTR}], ${NOT_TEXT_SEL}`)) return null;
       // The editable itself is never touched: a draft keeps whatever it holds. UNLESS the editable (or a
       // container with an editable in it) IS a message element — some sites render sent messages in
       // role=textbox containers, and those must hide like any other message.
@@ -945,7 +1451,7 @@
         if (text.length > CALL_PROSE_CHARS && !CALL_SHAPE.test(text.trimStart())) return null;
       }
       const index = textIndex(el);
-      let ranges = planHiddenRanges(index.text);
+      let ranges = planHiddenRangesFlat(index.text);
       // Gemini (and sites like it) render the user's sent text with a tiny label in front ("You said "):
       // the message then does not START with the wrapper, but it is the user's own message, it ENDS with
       // the closing tag and carries nothing else — hide it whole, label and all. (Assistant messages stay
@@ -954,6 +1460,9 @@
         ranges = [{ start: 0, end: index.text.length, kind: 'result' }];
       }
       if (inAssistant && ranges.length) return null; // a result quoted in the AI's words: left alone, on purpose
+      // The text of a LAYOUT wrapper can start with the first message's text (Claude's transcript wrapper
+      // starts with the instruction) but it holds several messages: layout is never hideable.
+      if (ranges.length && messageCount(el) > 1) return null;
       // A pure call disappears whether the assistant's markup is recognised or not — but never when the message
       // is the user's own (a call pasted into it is their text) and never when prose surrounds the call.
       const call = !inUser && isPureCall(index.text);
@@ -970,9 +1479,10 @@
         }
         return { el, index, ranges: [], call: true };
       }
+      if (scope && el === scope) break; // the message itself was checked: there is nothing above it to hide
       el = el.parentElement;
     }
-    climbExhausted = true; // no ancestor holds the full result text: the message cannot be hidden as it is
+    climbExhausted = true; // no element inside the message holds the full result text
     return null;
   }
 
@@ -983,61 +1493,211 @@
    * lookup. The word alone is enough for the call: a renderer may put typographic quotes around it, or split the
    * quoted key across several elements, and a text node that holds only `mcp_call` must still be found.
    */
-  const XPATH = `//text()[contains(., 'MCP_RESULT') or contains(., 'mcp_call')]`;
+  const XPATH_NODE = `text()[contains(., 'MCP_RESULT') or contains(., 'mcp_call')
+    or starts-with(normalize-space(.), 'LongArm')]`;
+  const XPATH = `//${XPATH_NODE}`;
+  /** Cheap gate on a mutation: could this text hold the bridge's words? */
+  const MAYBE_BRIDGE = /MCP_RESULT|mcp_call|LongArm/;
+  /** Never scanned: our own lines, and elements we already hid. */
+  const SKIP_SEL = `[${HIDDEN_ATTR}], [${MESSAGE_ATTR}], [${CHIP_ATTR}], [${DETAIL_ATTR}], [${NOTICE_ATTR}], [${NOTICE_MESSAGE_ATTR}]`;
 
-  /** One pass over the page: every message that carries the bridge's own text is cleaned up. */
+  /** A RESULT the scan could not hide: the user is looking at bridge text that should have vanished. */
+  function reportBlocked(node) {
+    if (Date.now() - lastBlockedReport < 8000) return; // at most once per 8 s, through the panel's reporter
+    lastBlockedReport = Date.now();
+    const sample = node.nodeValue.replace(/\s+/g, ' ').trim().slice(0, 90);
+    try { onBlocked?.(`no element holding the full result was found — starts with: ${sample}`); } catch { /* no reporter */ }
+  }
+
+  /** A call that is not hideable yet is probably still streaming in: keep its message in sight. */
+  function watchNode(node) {
+    if (!String(node?.nodeValue ?? '').includes('mcp_call')) return;
+    const host = node.parentElement?.closest?.(`${MESSAGE_SEL}, ${ASSISTANT_SEL}, ${USER_SEL}`) ?? node.parentElement;
+    if (host) watched.add(host);
+  }
+
+  /** Hides what one marker text node holds: the whole message, a part of it, or the JSON inside a reply. */
+  function processTextNode(node) {
+    const parent = node?.parentElement;
+    if (!parent || parent.closest(SKIP_SEL)) return; // already hidden, or ours
+    // A screen-reader copy ("You said: …" / "Claude responded: …") duplicates the message text; it is chrome,
+    // never the message itself, so it must never start a hide plan of its own.
+    if (parent.closest(VISUALLY_HIDDEN)) return;
+    const target = findTarget(node);
+    if (target) {
+      try { applyHidden(target); } catch { /* the DOM changed under us: the next scan retries */ }
+      return;
+    }
+    if (!node.nodeValue.includes('MCP_RESULT')) {
+      // Not the whole element, but a call with prose beside it: only the JSON is bridge text. The line for it
+      // comes from core_bridge (see running()); the scan hides a call found in history.
+      const inline = findInline(node);
+      if (inline) { try { hideInline(inline); } catch { /* the next scan retries */ } return; }
+    } else if (climbExhausted && /\[\s*MCP_RESULT\b/i.test(node.nodeValue) && parent.closest(USER_SEL)) {
+      // Only a real wrapper in the user's own message is a result this extension wrote and failed to hide. The
+      // word alone (an answer quoting `MCP_RESULT`) or the protocol's example inside the instructions is not.
+      reportBlocked(node);
+    }
+    watchNode(node); // not hideable yet: it may still be streaming in
+  }
+
+  /** One pass over a subtree that just changed: the same cleanup, without walking the whole page. */
+  function scanSubtree(root) {
+    if (!enabled || !root) return;
+    refreshSelectors(); // cached: the adapter registers once
+    if (root.nodeType === 3) { processTextNode(root); return; }
+    if (root.nodeType !== 1) return;
+    let found;
+    try { found = document.evaluate(`.//${XPATH_NODE}`, root, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null); } catch { return; }
+    for (let i = 0; i < found.snapshotLength; i += 1) processTextNode(found.snapshotItem(i));
+  }
+
+  /** The safety net: everything the marker mutations did not catch (a site that re-renders in its own way). */
   function scan() {
     if (!enabled) return;
-    maintainHidden(); // a site that wiped or reused a hidden element must not leave the chat broken
+    adoptForeign();
+    maintainHidden(true);
     pruneChips();
+    pruneNotices(true);
+    pruneForeign();
     refreshSelectors(); // the site's adapter (when there is one) contributes its own selectors to this pass
     let found;
     try { found = document.evaluate(XPATH, document, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null); } catch { return; }
-    for (let i = 0; i < found.snapshotLength; i += 1) {
-      const node = found.snapshotItem(i);
-      const parent = node?.parentElement;
-      if (!parent || parent.closest(`[${HIDDEN_ATTR}], [${MESSAGE_ATTR}], [${CHIP_ATTR}], [${DETAIL_ATTR}]`)) continue; // already hidden, or ours
-      const target = findTarget(node);
-      if (target) {
-        try { applyHidden(target); } catch { /* the DOM changed under us: the next scan retries */ }
-      } else if (!node.nodeValue.includes('MCP_RESULT')) {
-        // Not the whole element, but a call with prose beside it: only the JSON is bridge text. The line for it
-        // comes from core_bridge (see running()); the scan hides a call found in history.
-        const inline = findInline(node);
-        if (inline) { try { hideInline(inline); } catch { /* the next scan retries */ } }
-      } else if (climbExhausted) {
-        // A RESULT the scan could not hide: the user is looking at bridge text that should have vanished.
-        // Reported at most once every 8 s, through the reporter core_bridge wires to the panel.
-        if (Date.now() - lastBlockedReport >= 8000) {
-          lastBlockedReport = Date.now();
-          const sample = node.nodeValue.replace(/\s+/g, ' ').trim().slice(0, 90);
-          try { onBlocked?.(`no element holding the full result was found — starts with: ${sample}`); } catch { /* no reporter */ }
+    for (let i = 0; i < found.snapshotLength; i += 1) processTextNode(found.snapshotItem(i));
+    // A watched message that is hidden, gone, or no longer carries a call is done waiting.
+    for (const el of watched) {
+      if (el.isConnected === false || el.closest?.(`[${MESSAGE_ATTR}]`) || !MAYBE_BRIDGE.test(el.textContent ?? '')) watched.delete(el);
+    }
+    dirtyHidden.clear();
+  }
+
+  /** Cheap upkeep of our own nodes only: no page-wide selector, no XPath. */
+  function maintain() {
+    if (!enabled) return;
+    maintainHidden(false);
+    pruneChips();
+    pruneNotices(false);
+    flushWatched();
+    dirtyHidden.clear();
+  }
+
+  /** Watched messages whose text changed: re-read them (at most once per upkeep pass, so streaming stays cheap). */
+  function flushWatched() {
+    if (!dirtyWatched.size) return;
+    const roots = [...dirtyWatched];
+    dirtyWatched.clear();
+    for (const el of roots) {
+      if (!watched.has(el)) continue;
+      if (el.isConnected === false || el.closest?.(`[${MESSAGE_ATTR}]`)) { watched.delete(el); continue; }
+      try { scanSubtree(el); } catch { /* the next pass retries */ }
+      if (el.closest?.(`[${MESSAGE_ATTR}]`) || !MAYBE_BRIDGE.test(el.textContent ?? '')) watched.delete(el);
+    }
+  }
+
+  /** A node inside our own markup (or the panel): its text is display, never a message. */
+  function isOurs(node) {
+    const el = node?.nodeType === 1 ? node : node?.parentElement;
+    return Boolean(el && (el.id === HOST_ID || el.closest?.(SKIP_SEL)));
+  }
+
+  /** Typing in the composer must not schedule a scan; a sent message that happens to BE one still does. */
+  function isComposerOnly(node) {
+    const el = node?.nodeType === 1 ? node : node?.parentElement;
+    return Boolean(el?.closest?.(EDITABLE_SEL) && !el.closest(`${MESSAGE_SEL}, ${ASSISTANT_SEL}, ${USER_SEL}`));
+  }
+
+  /** The message a watched call lives in, when the mutated node belongs to it. */
+  function watchedHost(node) {
+    if (!watched.size) return null;
+    let el = node?.nodeType === 1 ? node : node?.parentElement;
+    for (let depth = 0; el && depth < 20; el = el.parentElement, depth += 1) {
+      if (watched.has(el)) return el;
+    }
+    return null;
+  }
+
+  /**
+   * Every DOM change passes through here; only the ones that can carry the bridge's words cost anything. A result
+   * lands as an added subtree (or a rewritten text node) and is hidden in this same microtask, before the page is
+   * painted. Everything else only schedules the cheap upkeep: nothing walks the whole document on a keystroke.
+   */
+  function onMutations(records) {
+    if (!enabled) return;
+    const roots = [];
+    const addRoot = (node) => {
+      if (!node || isOurs(node) || isComposerOnly(node)) return;
+      for (const root of roots) if (root === node || root.contains?.(node)) return;
+      for (let i = roots.length - 1; i >= 0; i -= 1) if (node.contains?.(roots[i])) roots.splice(i, 1);
+      roots.push(node);
+    };
+    for (const record of records) {
+      // A node inside one of ours was touched (a wipe or a reuse), or a call we are waiting for grew.
+      let streaming = false;
+      for (const node of [record.target, ...(record.addedNodes ?? [])]) {
+        const el = node.nodeType === 1 ? node : node.parentElement;
+        if (el) {
+          const marked = el.closest?.(`[${MESSAGE_ATTR}], [${HIDDEN_ATTR}], [${NOTICE_MESSAGE_ATTR}]`);
+          if (marked) dirtyHidden.add(marked);
+        }
+        const host = watchedHost(node);
+        if (host) { dirtyWatched.add(host); streaming = true; }
+      }
+      // A call still streaming in is re-read on the throttled upkeep, never once per token.
+      if (streaming) continue;
+      if (record.type === 'characterData') {
+        if (MAYBE_BRIDGE.test(record.target.nodeValue ?? '')) addRoot(record.target);
+      } else if (record.type === 'childList') {
+        for (const node of record.addedNodes) {
+          const text = node.nodeType === 3 ? node.nodeValue ?? '' : node.textContent ?? '';
+          if (MAYBE_BRIDGE.test(text)) addRoot(node);
         }
       }
     }
+    for (const root of roots) {
+      try { scanSubtree(root); } catch { /* the sweep retries */ }
+    }
+    schedule();
   }
 
   let enabled = true; // on by default: the setting only has to turn it OFF (see the header)
   let observer = null;
   let timer = null;
-  let lastScan = 0;
+  let lastUpkeep = 0;
+  let sweepTimer = null;
 
-  // At most one scan every 400 ms: a chat repaints a lot, and the pass is cheap but not free.
+  // Upkeep is cheap (our own elements only): at most one pass every 400 ms of page activity.
   function schedule() {
     if (!enabled || timer) return;
-    const wait = Math.max(0, 400 - (Date.now() - lastScan));
-    timer = setTimeout(() => { timer = null; lastScan = Date.now(); scan(); }, wait);
+    const wait = Math.max(0, 400 - (Date.now() - lastUpkeep));
+    timer = setTimeout(() => { timer = null; lastUpkeep = Date.now(); maintain(); }, wait);
+  }
+
+  // The full sweep is the safety net: a site that changes the page without leaving a marker mutation behind is
+  // caught here, at a cost that never competes with the page's own rendering.
+  function scheduleSweep() {
+    if (!enabled || sweepTimer) return;
+    sweepTimer = setTimeout(() => {
+      sweepTimer = null;
+      if (!enabled) return;
+      if (!document.hidden) scan();
+      scheduleSweep();
+    }, 12000);
+    sweepTimer?.unref?.(); // Node (the tests run this file outside a page): a safety net must not hold the process
   }
 
   function start() {
     if (observer || typeof MutationObserver === 'undefined') return;
-    observer = new MutationObserver(schedule);
+    observer = new MutationObserver(onMutations);
     observer.observe(document.documentElement, { childList: true, subtree: true, characterData: true });
     schedule();
+    scheduleSweep();
   }
 
   function stop() {
     if (timer) { clearTimeout(timer); timer = null; }
+    if (sweepTimer) { clearTimeout(sweepTimer); sweepTimer = null; }
+    styleObserver?.disconnect?.(); // everything is put back next: nothing left to watch
+    styleObserver = null;
     if (!observer) return;
     observer.disconnect();
     observer = null;
@@ -1046,9 +1706,11 @@
   /** Puts every hidden message and part back on screen: the chat is exactly what it was before. */
   function unhideAll() {
     for (const entry of pending) entry.animation?.cancel();
-    for (const el of document.querySelectorAll?.(`[${CHIP_ATTR}], [${DETAIL_ATTR}]`) ?? []) el.remove();
+    for (const el of document.querySelectorAll(`[${NOTICE_MESSAGE_ATTR}]`)) restoreNotice(el);
+    for (const el of document.querySelectorAll?.(`[data-wmb-line], [${CHIP_ATTR}], [${DETAIL_ATTR}], [${NOTICE_ATTR}]`) ?? []) el.remove();
     chips.length = 0;
     pending.length = 0;
+    notices.length = 0;
     for (const el of document.querySelectorAll(`[${MESSAGE_ATTR}]`)) {
       let saved = null;
       try { saved = JSON.parse(el.getAttribute(DISPLAY_ATTR) ?? 'null'); } catch { /* no saved value */ }
@@ -1056,8 +1718,16 @@
       else el.style.removeProperty('display');
       el.removeAttribute(MESSAGE_ATTR);
       el.removeAttribute(DISPLAY_ATTR);
+      hiddenMessages.delete(el);
+      dirtyHidden.delete(el);
+      unwatchDisplay(el);
     }
     for (const span of document.querySelectorAll(`[${HIDDEN_ATTR}]`)) unwrapSpan(span);
+    hiddenMessages.clear();
+    hiddenSpans.clear();
+    dirtyHidden.clear();
+    watched.clear();
+    dirtyWatched.clear();
   }
 
   /**
@@ -1085,6 +1755,7 @@
     unhideAll,
     running,
     dropped,
+    settled,
     /** core_bridge wires its panel logger here: hide reports results it could not hide (at most one per 8 s). */
     set reporter(fn) { onBlocked = fn; },
   };
@@ -1096,12 +1767,13 @@
    * element a message is, where hiding lands, whether the found text is the whole message, and the plan applied.
    * The page itself only ever calls `WMB.hide`.
    */
-  WMB.hideInternals = { findTarget, findInline, hideInline, messageElement, hideMessage, isWholeMessage, applyHidden };
+  WMB.hideInternals = { findTarget, findInline, hideInline, messageElement, hideMessage, isWholeMessage, applyHidden, noticeHost, addNoticeLine };
 
   if (typeof document !== 'undefined') {
     // Lines left behind by a previous copy of this script (an extension reload): this instance owns none yet, and
     // a stale `running` line from that copy would never be withdrawn. The scan below recreates the current ones.
-    for (const el of document.querySelectorAll?.(`[${CHIP_ATTR}], [${DETAIL_ATTR}]`) ?? []) el.remove();
+    for (const el of document.querySelectorAll?.(`[${NOTICE_MESSAGE_ATTR}]`) ?? []) restoreNotice(el);
+    for (const el of document.querySelectorAll?.(`[data-wmb-line], [${CHIP_ATTR}], [${DETAIL_ATTR}], [${NOTICE_ATTR}]`) ?? []) el.remove();
     // Enabled from the start, before the extension has said anything: the protocol must never be on screen just
     // because a state query was slow or failed. The setting can only turn it off afterwards.
     start();

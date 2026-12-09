@@ -363,7 +363,7 @@ $('#perm-all').append(...globalSeg.childNodes);
 // the settings and the last calls. Stays local: it is only COPIED, the user pastes it wherever they want.
 
 $('#copy-diagnostics').addEventListener('click', guard(async () => {
-  const [state, { history }] = await Promise.all([api('GET_STATE'), api('GET_HISTORY')]);
+  const [state, { history }, { entries: logs }] = await Promise.all([api('GET_STATE'), api('GET_HISTORY'), api('GET_LOG')]);
   const diagnostics = {
     when: new Date().toISOString(),
     extension: { version: state.version, userAgent: navigator.userAgent },
@@ -374,6 +374,7 @@ $('#copy-diagnostics').addEventListener('click', guard(async () => {
     })),
     settings: state.settings,
     history: history.slice(0, 20),
+    log: logs.slice(-300),
   };
   const text = JSON.stringify(diagnostics, null, 2);
   try {
@@ -384,6 +385,95 @@ $('#copy-diagnostics').addEventListener('click', guard(async () => {
     console.log('[LongArm diagnostics]', text);
   }
 }));
+
+// ───────────────────────── The log ─────────────────────────
+// The line format is one per row, oldest first: `2026-12-01T12:00:00.000Z [info] https://claude.ai/… message`.
+// A downloaded file is meant to be attached to a report as it is.
+
+const logLine = (entry) => {
+  const when = new Date(Number(entry?.t) || 0).toISOString();
+  const level = entry?.lvl ?? 'info';
+  return `${when} [${level}]${entry?.url ? ` ${entry.url}` : ''} ${entry?.msg ?? ''}`;
+};
+
+async function refreshLogCount() {
+  try {
+    const { entries } = await api('GET_LOG');
+    $('#log-count').textContent = entries.length ? `${entries.length} line${entries.length === 1 ? '' : 's'}` : 'Empty';
+  } catch { /* the popup is closing */ }
+}
+
+$('#download-log').addEventListener('click', guard(async () => {
+  let entries;
+  try {
+    ({ entries } = await api('GET_LOG'));
+  } catch (err) {
+    // The popup is read from disk on every open, the worker is not: a stale worker answers the new message with
+    // "unknown message" until the extension is reloaded. Say that instead of the protocol string.
+    throw /unknown message/i.test(err.message)
+      ? new Error('The extension is running an older build: reload LongArm in chrome://extensions, then reopen this popup.')
+      : err;
+  }
+  const blob = new Blob([entries.map(logLine).join('\n')], { type: 'text/plain' });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = `longarm-log-${new Date().toISOString().replace(/[:.]/g, '-')}.txt`;
+  document.body.append(link);
+  link.click();
+  link.remove();
+  URL.revokeObjectURL(url);
+  toast(entries.length ? `Log downloaded: ${entries.length} lines.` : 'The log is empty: run the action you want to capture first.');
+}));
+
+$('#clear-log').addEventListener('click', guard(async () => {
+  await api('CLEAR_LOG');
+  refreshLogCount();
+  toast('Log cleared.');
+}));
+
+refreshLogCount();
+
+// ───────────────────────── The page-structure capture ─────────────────────────
+// Download is a JSON file the recorder's events land in: samples of turns/streaming flags and the moments the
+// extension's own nodes were added, removed or moved. Structure only — the messages' words are never recorded.
+
+async function refreshCaptureCount() {
+  try {
+    const { entries } = await api('GET_CAPTURE');
+    $('#capture-count').textContent = entries.length ? `${entries.length} event${entries.length === 1 ? '' : 's'}` : 'Empty';
+  } catch { /* the popup is closing */ }
+}
+
+$('#download-capture').addEventListener('click', guard(async () => {
+  let entries;
+  try {
+    ({ entries } = await api('GET_CAPTURE'));
+  } catch (err) {
+    throw /unknown message/i.test(err.message)
+      ? new Error('The extension is running an older build: reload LongArm in chrome://extensions, then reopen this popup.')
+      : err;
+  }
+  const payload = { when: new Date().toISOString(), extension: chrome.runtime.getManifest().version, entries };
+  const blob = new Blob([JSON.stringify(payload, null, 1)], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = `longarm-capture-${new Date().toISOString().replace(/[:.]/g, '-')}.json`;
+  document.body.append(link);
+  link.click();
+  link.remove();
+  URL.revokeObjectURL(url);
+  toast(entries.length ? `Capture downloaded: ${entries.length} events.` : 'The capture is empty: turn "Record page structure" on first.');
+}));
+
+$('#clear-capture').addEventListener('click', guard(async () => {
+  await api('CLEAR_CAPTURE');
+  refreshCaptureCount();
+  toast('Capture cleared.');
+}));
+
+refreshCaptureCount();
 
 // ───────────────────────── History ─────────────────────────
 
@@ -430,6 +520,7 @@ function renderSettings(state) {
   $('#set-hideProtocol').checked = settings.hideProtocol !== false;
   $('#set-autoEnableDiscovered').checked = Boolean(settings.autoEnableDiscovered);
   $('#set-focusFallback').checked = settings.focusFallback;
+  $('#set-debugCapture').checked = Boolean(settings.debugCapture);
 
   $('#version').textContent = state.version ? `v${state.version}` : '';
   $('#version-line').textContent = state.version ? `LongArm v${state.version}` : '';
@@ -437,7 +528,7 @@ function renderSettings(state) {
 
 $('#master').addEventListener('change', guard((e) => api('UPDATE_SETTINGS', { settings: { bridgeEnabled: e.target.checked } })));
 
-for (const key of ['autoSend', 'hideProtocol', 'focusFallback', 'autoEnableDiscovered']) {
+for (const key of ['autoSend', 'hideProtocol', 'focusFallback', 'autoEnableDiscovered', 'debugCapture']) {
   $(`#set-${key}`).addEventListener('change', guard((e) => api('UPDATE_SETTINGS', { settings: { [key]: e.target.checked } })));
 }
 $('#discover-now').addEventListener('click', guard(async () => {

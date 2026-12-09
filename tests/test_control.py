@@ -28,8 +28,13 @@ def entry(name, port):
     return {"name": name, "port": port, "command": [sys.executable, FIXTURE]}
 
 
-def call(method, path, origin=None):
-    req = urllib.request.Request(f"http://127.0.0.1:{CONTROL}{path}", method=method, data=b"" if method == "POST" else None)
+def call(method, path, origin=None, body=None):
+    data = None
+    if method == "POST":
+        data = json.dumps(body).encode("utf-8") if body is not None else b""
+    req = urllib.request.Request(f"http://127.0.0.1:{CONTROL}{path}", method=method, data=data)
+    if body is not None:
+        req.add_header("Content-Type", "application/json")
     if origin:
         req.add_header("Origin", origin)
     try:
@@ -69,6 +74,8 @@ def stop_everything():
 def main():
     stop_everything()
     with tempfile.TemporaryDirectory() as tmp:
+        # The log sink is pointed at the temp folder: running the tests must never write into the project's log.
+        ENV["WMB_LOG_FILE"] = str(Path(tmp) / "longarm.log")
         config = Path(tmp) / "servers.json"
         # BOM on purpose: PowerShell adds it and it used to break reading
         config.write_text(json.dumps({"servers": [entry("one", 18771), entry("two", 18772)]}), encoding="utf-8-sig")
@@ -91,6 +98,22 @@ def main():
             assert call("GET", "/shutdown")[0] == 405
             assert call("GET", "/restart")[0] == 405
             assert call("GET", "/open-config")[0] == 405
+            assert call("GET", "/log")[0] == 405, "/log only accepts POST"
+
+            # The log sink: the page/worker lines land in <project>/longarm.log (here: the temp file), one
+            # readable line each, stamped and tagged; any page can NOT write into it.
+            assert call("POST", "/log", origin="https://evil.example", body={"entries": [{"msg": "x"}]})[0] == 403
+            status, body = call("POST", "/log", origin=f"chrome-extension://{EXTENSION_ID}", body={"entries": [
+                {"t": 1_700_000_000_000, "lvl": "error", "url": "https://claude.ai/chat/1", "msg": "send FAILED\nsecond line"},
+                {"lvl": "warn", "msg": "no timestamp"},
+            ]})
+            assert status == 200 and body["written"] == 2, (status, body)
+            text = Path(ENV["WMB_LOG_FILE"]).read_text(encoding="utf-8")
+            assert "[error] https://claude.ai/chat/1 send FAILED second line" in text, text
+            assert "2023-11-14T22:13:20.000Z" in text, f"the timestamp is UTC ISO: {text}"
+            assert "[warn] no timestamp" in text, text
+            assert call("POST", "/log/clear", origin=f"chrome-extension://{EXTENSION_ID}")[0] == 200
+            assert Path(ENV["WMB_LOG_FILE"]).read_text(encoding="utf-8") == "", "clear empties the file"
 
             # Anti DNS-rebinding: a non-local Host is rejected
             conn = http.client.HTTPConnection("127.0.0.1", CONTROL, timeout=5)

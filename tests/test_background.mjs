@@ -44,7 +44,7 @@ class FakeWebSocket {
     if (msg.id === undefined) return;
     const results = {
       initialize: { serverInfo: { name: 'fake' } },
-      'tools/list': { tools: [{ name: 'take_screenshot', description: 'view', inputSchema: { type: 'object', properties: {} } }] },
+      'tools/list': { tools: [{ name: 'take_screenshot', description: 'view', inputSchema: { type: 'object', properties: {} }, annotations: { readOnlyHint: true } }] },
       'tools/call': { content: [{ type: 'image', data: 'QUJD', mimeType: 'image/jpeg' }] },
       ping: {},
     };
@@ -111,6 +111,8 @@ const id = state.servers[0].id;
 // 3) "ask" permission: there are tools; the image arrives intact from the MCP
 let tools = await call({ type: 'GET_ACTIVE_TOOLS' });
 assert.equal(tools.tools.length, 1);
+// The MCP annotations reach the page: the repeat policy reads readOnlyHint to decide replay vs hold.
+assert.deepEqual(tools.tools[0].annotations, { readOnlyHint: true }, 'tool annotations are passed through to the controller');
 const listRoundTrips = toolsListRequests;
 await call({ type: 'GET_ACTIVE_TOOLS' });
 assert.equal(toolsListRequests, listRoundTrips, 'the 10 s heartbeat is served from the tools cache, not a new handshake');
@@ -207,6 +209,51 @@ for (const bogus of ['constructor', 'toString', 'hasOwnProperty', 'valueOf']) {
   assert.equal(res.ok, false);
   assert.match(res.error, /Unknown message/);
 }
+
+// 10) The log: a page batch is persisted (session storage, so a suspended worker keeps it), bounded, carries
+// the tab that wrote it, and can be read and cleared by the popup.
+await call({ type: 'CLEAR_LOG' }); // the worker here is a live machine: earlier lines (a bridge was found) are real
+const appended = await call(
+  { type: 'LOG_APPEND', entries: [
+    { t: 1_700_000_000_000, lvl: 'error', msg: 'send FAILED — Could not confirm the send' },
+    { t: 1_700_000_000_001, lvl: 'nonsense', msg: 'x'.repeat(900) },
+  ] },
+  { tab: { id: 42, url: 'https://claude.ai/chat/1' } },
+);
+assert.equal(appended.ok, true);
+let log = await call({ type: 'GET_LOG' });
+assert.equal(log.entries.length, 2, 'both lines are stored');
+assert.equal(log.entries[0].lvl, 'error', 'the level is kept');
+assert.equal(log.entries[1].lvl, 'info', 'an unknown level is stored as info');
+assert.equal(log.entries[1].msg.length, 500, 'a line is bounded');
+assert.equal(log.entries[0].tab, 42, 'the tab that wrote it rides with the line');
+assert.equal(log.entries[0].url, 'https://claude.ai/chat/1', 'and its url');
+assert.ok((sessionStore.wmb_logs ?? []).length >= 2, 'the log lives in session storage (survives worker suspension)');
+assert.equal((await call({ type: 'CLEAR_LOG' })).ok, true);
+log = await call({ type: 'GET_LOG' });
+assert.equal(log.entries.length, 0, 'clear drops every line');
+
+// 11) The page-structure capture: batches from the recorder are stored apart from the log, carry the tab, and
+//     an entry that is too big is replaced by a small marker instead of eating the session quota.
+await call({ type: 'CLEAR_CAPTURE' });
+assert.equal((await call({
+  type: 'CAPTURE_APPEND',
+  events: [
+    { t: 1_700_000_000_000, kind: 'sample', scene: { url: 'https://chatgpt.com/c/1', streaming: true, turns: [{ at: 'div[data-turn=assistant]' }] } },
+    { t: 1_700_000_000_001, kind: 'event', what: 'wmb-added', at: 'div[data-wmb-chip]' },
+    { t: 1_700_000_000_002, kind: 'sample', scene: { blob: 'x'.repeat(20000) } },
+  ],
+}, { tab: { id: 7, url: 'https://chatgpt.com/c/1' } })).ok, true);
+const capture = await call({ type: 'GET_CAPTURE' });
+assert.equal(capture.entries.length, 3, 'all three events arrive');
+assert.equal(capture.entries[0].kind, 'sample');
+assert.equal(capture.entries[0].scene.streaming, true, 'the streaming flag is kept');
+assert.equal(capture.entries[0].tab, 7, 'the tab rides with the sample');
+assert.equal(capture.entries[1].what, 'wmb-added', 'the marker event is kept');
+assert.equal(capture.entries[2].what, 'oversize-skipped', 'an oversized scene never fills the quota');
+assert.ok((sessionStore.wmb_capture ?? []).length >= 1, 'the capture lives in session storage');
+assert.equal((await call({ type: 'CLEAR_CAPTURE' })).ok, true);
+assert.equal((await call({ type: 'GET_CAPTURE' })).entries.length, 0, 'clear drops the capture');
 
 console.log('✔ test_background: all checks passed');
 process.exit(0); // the service worker keepalive keeps the process alive

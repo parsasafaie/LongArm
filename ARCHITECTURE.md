@@ -50,7 +50,7 @@ Content scripts cannot use ES modules, so they load as plain scripts in a fixed 
    of the page (an old tab detects a reload of the extension and asks for F5).
 5. `hide.js` — keeps the bridge's own text out of sight (display-only).
 6. `ui_widget.js` — the floating panel and the approval dialog.
-7. `call_registry.js` — the ONE semantic repeat-guard: an identical call is answered from the previous result, and a runaway loop is halted, instead of re-running a side effect.
+7. `call_registry.js` — the ONE repeat policy: an identical call inside the window is replayed (read-only), held (a side effect — never handed an old result), retried once (a failure), held after a timeout (a side effect), or halted (a resend of a blocked call / a real runaway loop), with the reason, the retry time and whether it is terminal.
 8. `adapters/base_adapter.js` + one platform adapter — DOM watching, sending, attaching files.
 9. `core_bridge.js` — the controller that ties it all together.
 
@@ -175,7 +175,7 @@ detect (1..N calls + the conversation/turn they belong to)
   → for each call, in order, under ONE queue budget:
        resolveCall (refresh state once if stale)
        → bridge.list_tools?  → answer inline, nothing runs
-       → repeat guard hit?   → replay / halt / runaway error, nothing runs
+       → repeat policy hit?  → replay / hold / halt, nothing runs (reason + retry_after_ms answered)
        → permission deny?    → NOT_ALLOWED text
        → permission ask?     → approval dialog (Run / Always allow / Reject; Escape refuses)
        → CALL_TOOL           → background → WebSocket → MCP server
@@ -188,22 +188,45 @@ The whole detection is one unit of work: an exception or a refused approval answ
 remaining calls still run and are answered. A batch never loses a real call silently (only an echoed
 placeholder from the instructions is ignored, without an answer).
 
-- **Repeat guard / loop breaker** (`call_registry.js`): the ONE semantic dedup. It maps
-  `hash(server, name, canonicalized arguments)` → `{count, at, result}`; object keys are sorted, so a
-  resend with reordered keys is the SAME call. `REPEAT_CALLS = { windowMs: 15 s, max: 1 }`. Inside the
-  15 s window of the original run: the **first** repeat is answered from the previous result with an
-  "it was NOT run again" note; the **second** is answered with «Runaway loop prevented…» (error,
-  nothing runs); the **third and later** with the «repeated too many times» error. Every tier is an
-  ANSWER, never silence. The guard only applies where a replay is safe: permission `allow`, or `ask`
-  when the cached result is a refusal (then the dialog is not shown again; after a successful `ask`
-  call the next identical call asks again). `deny` never reaches it — the rejected answer is produced
-  every time. A replay bumps the count but NOT the window (`at` stays), so the guard cannot be kept
-  alive forever. The registry is cleared by a *real* user send (`noteUserSend`, `isTrusted` events
-  only) and by any permission change. Memory is bounded: an expired entry is dropped, at most 50 calls
-  are remembered (oldest out first), and a result too large to hold — attachments are base64 — is
-  cached as a short notice instead of its payload. What stays OUT of it on purpose: the adapters' DOM
-  bookkeeping (which element of the page already fired) — that is a property of the page's repaints,
-  not of the conversation, and each platform's DOM behaves differently.
+- **Repeat policy / loop breaker** (`call_registry.js`): the ONE semantic dedup, and the only place the
+  policy lives — the controller calls `decide()` once and obeys it, so the cache and the loop guard cannot
+  disagree. It maps `hash(server, name, canonicalized arguments)` → `{count, at, result, outcome,
+  requestId, held, halted}`; object keys are sorted, so a resend with reordered keys is the SAME call.
+  `REPEAT_CALLS = { windowMs: 15 s, max: 4 }`. Inside the window of the original RUN:
+
+  | previous answer | tool | action | why |
+  |---|---|---|---|
+  | success | read-only (`readOnlyHint`) | `replay`, `cached: true` | the answer is still true; nothing runs |
+  | success | side effect (the default) | `hold` | replaying it would report a second run that never happened |
+  | refusal | any | `replay` | nothing ran, and the user is not asked twice |
+  | failure | any | `run` once more | a transient error deserves one retry |
+  | failure (twice) | any | `hold` | no hammering inside the window |
+  | timeout | read-only | `run` once more | a read cannot change anything |
+  | timeout | side effect | `hold` | it may have partially applied; never retried blindly |
+  | any `hold` | any | `halt` on the next resend | a blocked call may not be retried automatically |
+  | `max` answers | any | `halt` | a real runaway loop: the AI was answered `max` times and kept going |
+
+  Every hold/halt is an ANSWER, never silence, and carries `repeat.action`, `repeat.reason`,
+  `repeat.terminal` (true only for a halt), `repeat.retry_allowed: false` (a hold), `repeat.original_request_id`,
+  `repeat.window_ms` and `repeat.retry_after_ms` in the result JSON (a halt also carries
+  `repeat.requires_new_user_turn`), so the AI knows exactly why it stopped and what may happen next. A `hold` expires with the window: after `retry_after_ms` the identical call
+  runs fresh. A `halt` is terminal for the turn: the entry outlives the window, and only `clear()` — a
+  *real* user send (`noteUserSend`, `isTrusted` events only) or a permission change — reopens it.
+  **The first halt is the last result typed into the chat.** Every further identical detection in the
+  same turn (a repaint, the AI resending the blocked call, a re-render) is still blocked but is NOT
+  answered again: the controller drops its compact line and logs `Halted call repeated …` in the panel.
+  Another `halted` result would itself prompt the AI into another reply — that is the loop that produced
+  a stream of identical halted messages. A halted result also does not count as a delivery in the
+  adapter's repeat bookkeeping, and the repeat id carries the user-turn token, so a repaint cannot reopen
+  the call; only a new user turn can. `ask`
+  keeps its promise — the dialog is shown for every RUN (a refusal is replayed without it); `deny` never
+  reaches the policy (its rejected answer is produced every time and nothing is recorded). A replay/hold
+  bumps the count but NOT the window (`at` stays), so the guard cannot be kept alive forever and the retry
+  time is honest. Memory is bounded: an expired entry is dropped, at most 50 calls are remembered (oldest
+  out first — a halted entry survives the window but not the cap), and a result too large to hold —
+  attachments are base64 — is cached as a short notice instead of its payload. What stays OUT of it on
+  purpose: the adapters' DOM bookkeeping (which element of the page already fired) — that is a property of
+  the page's repaints, not of the conversation, and each platform's DOM behaves differently.
 - **One call, one tab (R-01)**: before running, the page asks the service worker to `CLAIM_CALL` with a
   per-page tab id. Another tab showing the same conversation gets `fresh:false` and is answered with an
   explicit «already running in another tab» error (never silence, never a second execution); the SAME
@@ -251,21 +274,69 @@ placeholder from the instructions is ignored, without an answer).
 
 ### 1.5 Compact protocol text (hide.js)
 
-Display-only cleanup, on by default. It recognises the two kinds of text the bridge puts on a page:
-`[MCP_RESULT …]` messages (the whole protocol) and the AI's pure `mcp_call` replies. Nothing is deleted
-from the DOM; turning the option off restores everything byte for byte. Detection is selector-free
-(XPath over text nodes) so a site redesign cannot break it.
+Display-only cleanup, on by default. It recognises the three kinds of text the bridge puts on a page:
+`[MCP_RESULT …]` messages (the whole protocol), the AI's pure `mcp_call` replies, and the two protocol
+texts the panel sends on a user click (Instructions / Reminder — recognised by a stable phrase from each,
+so ordinary prose that merely starts with «LongArm:» is never touched). Nothing is deleted from the DOM;
+turning the option off restores everything byte for byte. Detection is selector-free (XPath over text
+nodes) so a site redesign cannot break it. A DOM change that could carry that text is examined at once, in
+the observer's own microtask (a result is hidden before the page paints); the whole-document XPath runs
+only as a periodic safety net (load, focus, every 12 s), and the upkeep of hidden elements touches only
+the elements hide.js hid, never the conversation.
+
+A hidden instruction or reminder leaves one quiet divider in its place — two rules reaching for the edges
+with a centred label (`sent instructions` / `sent reminder`) — so the rules the AI received never sit in
+the chat as a wall of text. The message itself is hidden (`display:none`, its previous value kept on the
+node so a reload can restore it) and the divider is inserted in the TURN wrapper right where the message
+was: it is drawn on the chat background, never inside the message bubble, and it moves with the turn (so a
+virtualized list cannot slide it to the top of the scroller — which is exactly what a sibling of the turn
+did). A turn the site has not committed yet (a chat still streaming: no role/turn marker on the message)
+is climbed the same way a hidden message is, so the divider lands outside the site's own bubble until the
+re-render commits the turn. A site may nest its message marker INSIDE that bubble (Claude's
+`[data-testid=user-message]` does): the divider is placed by climbing to the outermost wrapper that holds
+only this message, never by inserting before the marker itself. One divider per message; while a streaming
+turn holds two copies of the sent text (the site's own and the committed one) they share that one divider,
+which stays with the copy the site keeps. The divider goes when the message goes or the site reuses it, and
+comes back if the site drops it or wipes the hidden display. Turning the option off restores every message
+and removes every divider.
+
+A marker never climbs beyond the message it lives in. Without that stop, a layout wrapper that merely
+CONTAINS an older instruction message could be taken for one: Claude's transcript wrapper starts with the
+first message's text, and an sr-only copy of a reply (the call included) used to climb out of its message
+and hide the whole conversation. The scan checks the message element and stops there — outside it, prose
+and layout containers are never hideable. A virtual scroller is never hidden either: Gemini's
+`infinite-scroller` starts with its first request's text, so the blind first pass used to take it for a
+notice message and hide the entire transcript behind one divider. The scroller is in the never-hide list,
+and a candidate notice host that holds another message is skipped (nested copies of the same bubble still
+contain the marker, so they are not "another message"). A site that copies a whole turn copies our divider
+and line nodes with it; a copy has no entry behind it, so every pass removes the copies and empty line
+boxes (Claude's virtualized rows once showed the same "sent instructions" three times).
 
 A hidden result leaves one short terminal-style line in its place — `▸ ● MCP terminal › run_command`,
 plus the status when it is not ok; a batch gets one line per block, each inserted as the extension's own
-node before the hidden message together with its detail (the result's body, or the call's JSON). A
+node before the hidden message together with its detail (the result's body, or the call's JSON). One result
+is one line even when the site shows it twice: a long result is also attached as a file, and Claude previews
+that file inside the message, so a block whose body is CONTAINED in another block of the same call is the
+same result — the longest copy is the one kept. A line is also lifted out of any wrapper WE hid: when the
+site re-renders a result message into a turn that the cleanup hides whole (Claude does), the line is placed
+before that turn instead of staying invisible inside it. And a message that leaves the DOM for a moment
+(a virtualized list detaches a row and re-inserts the very same node, markers included) keeps its line or
+divider entry: the entry waits and places it again on re-attach, instead of leaving the message hidden
+with no line and nothing to rescan. A
 hidden call shows the same line with `running`, but only when core_bridge reports that the call really
 started (the adapter's detection): a call already sitting in a reopened chat was never detected, so it
-can never claim to be running. A line is withdrawn on the next pass when its call stops being the newest
+can never claim to be running. When a call ends, core_bridge settles its line IMMEDIATELY with the
+protocol status (`ok`, `error`, `timeout`, `rejected`, `deduplicated` → `held`, `halted`) — before the
+result is delivered — and a sweep gives every line the parser did not execute (`no result`) its own
+terminal word, so a slow or failed send never leaves a line on `running`. This
+covers a staged send (`autoSend` off), a message the site swallowed, and a result the cleanup could
+not hide. That failure is reported at most once per 8 s, and only for a real `[MCP_RESULT` wrapper in the
+user's own message: an answer that merely quotes the word (or the instructions' own example) is not a
+stuck result and must not raise the error. A still-running line is withdrawn on the next pass when its call stops being the newest
 message, and removed at once when the bridge reports that the call will get no result (an ignored
-placeholder, a failed delivery, a conversation that moved on). The result's line replaces the running
-one (matched by server and tool, by the tool alone for a wrong-server notice, and only within the same
-tree), so one call never leaves two lines. Clicking a line (or Enter) opens that line's own detail right
+placeholder, a failed delivery, a conversation that moved on); a settled line is history and stays, like
+a result line. The result's line replaces the running/settled one (matched by server and tool, by the
+tool alone for a wrong-server notice, and only within the same tree), so one call never leaves two lines. Clicking a line (or Enter) opens that line's own detail right
 under it — never its neighbours' — and clicking again tucks it away. The line sits before the whole
 TURN, outside the message element: the detail holds the call's `mcp_call`, and an adapter that reads a
 message's text to find calls must never see it as a new request (the ChatGPT scan also skips these
@@ -305,9 +376,57 @@ of the matching list — the first match wins and the older selectors keep worki
 ChatGPT is the exception: its calls are located by text (code viewers outside the message
 containers), so it brings its own scan loop. It also resolves the composer through the chat form and
 never touches a writing block (Canvas, Artifact, document editor): the same isolation applies to the
-DOM writer in `utils.js`.
+DOM writer in `utils.js`. Each site's own composer is allowlisted by its own marker — `#prompt-textarea`,
+`[data-testid="chat-input"]` (Claude), `<rich-textarea>` (Gemini) — so a layout class that merely contains
+«canvas» (Gemini's chat window carries `lm-canvas-styling`) can never make the chat itself unwritable.
 
-### 1.7 Local ports
+ChatGPT's current renderer is the other exception, and a bigger one: a turn (`data-turn-key`) is one
+EXCHANGE holding a user message and the reply, and neither message has `data-message-author-role`,
+`data-turn` or a testid — the role lives only in a screen-reader heading (`You said:` / `ChatGPT said:`)
+inside a hashed-class block. The adapter therefore **marks** each message block with
+`data-wmb-cgpt-role` in `prime()`, the highest ancestor that still holds ONE role heading (its parent
+holds both, so the mark can never cover the answer beside a user message). `hide.js` calls `prime()`
+before every pass and uses the mark as the message boundary. Because `hide.js` is injected BEFORE the
+adapters, its first pass can run with no marker at all; when the adapter arrives, every notice and every
+hidden block of that blind pass is restored and the same text is hidden again with the real boundaries
+(the current pass does it, and one extra pass is scheduled from `refreshSelectors`), so nothing guesses
+its way through a streaming answer. A chat whose URL carries ChatGPT's local draft id
+(`/c/local-chatgpt%3A…`) counts as a new chat too, from EITHER side of the move: that id is only ever made by
+this client for the chat on screen, so the first assignment (`/` → draft, made right after the send, before
+any message exists) adopts without a signature, and the later draft → `/c/<id>` move adopts as well. The
+conversation alias is kept as a chain (send-time token → final URL), so a request detected under the token is
+still accepted after both moves, and the first reply's call is never mistaken for history.
+
+### 1.7 The log
+
+Every page line goes through `WMB.log` (`content_scripts/utils.js`): the panel keeps the last six in memory,
+the page keeps a ring of 300, and the lines are forwarded in batches (`LOG_APPEND`) to the worker, which
+persists them in `chrome.storage.session` (last 5000) with the tab and URL. The worker ALSO posts every batch
+to the bridge's control port (`POST /log`), which appends the same lines to `<project>/longarm.log` (rotated
+at 2 MB) — a bug report can point at one file. The bridge may be off when a line is written: entries wait in
+the worker (up to 2000) and the keepalive alarm retries, so a bridge restart loses nothing. The popup's
+Settings → Log downloads the stored copy as a text file, and "Copy diagnostics" embeds the last 300 lines in
+its JSON. Messages are plain text on purpose: no tool arguments or page content ever reach a log that may
+travel with a bug report. The widget logs its own start, every button activation and every page event that
+reached it (pointerdown / pointerup / click), so «the button did nothing» can be told apart from «the page
+swallowed the event» or «the send failed at the text box». Uncaught errors and unhandled rejections in a
+content script become lines, and so do worker-side failures (a message handler throwing, the bridge going
+online or offline). `session` storage (not `local`) is deliberate: the stored copy must survive the worker
+being suspended, and must not become a file the user did not ask to keep.
+
+A separate **recorder** (`content_scripts/recorder.js`, popup → Settings → Debug) exists for the bugs a log
+cannot see: what the page looks like and does at the DOM level — a compact line in the wrong spot, a message
+that stays hidden after its text changed, a divider that jumps, a chat that renders its turns differently
+WHILE streaming. When switched on it samples, every ~400 ms, a compact scene of the conversation tail —
+`tag#id.class[testid]`, `data-turn` / `data-message-author-role` / `data-is-streaming`, and exactly where the
+extension's chips, details and dividers sit with their neighbours — plus an event whenever one of those own
+nodes is added, removed or restyled, and the moments a call is detected/settled. Message text is never
+recorded; the events go to the worker (`CAPTURE_APPEND`) and live in `chrome.storage.session` (last 1200,
+oversized scenes replaced by a marker), downloaded as JSON from the popup and stopped by itself after ten
+minutes. It is a general recorder, not a streaming-only probe: the layout is sampled over time, which is what
+makes any «right after the fact, wrong during it» behavior readable afterwards.
+
+### 1.8 Local ports
 
 | Port | Owner | Purpose |
 |---|---|---|
@@ -417,19 +536,22 @@ message). The installed instructions, `instructions/instructions.txt`, teach exa
 block per call, in call order:
 
 ```
-[MCP_RESULT server="…" tool="…" status="ok|error|rejected|format_error"]
+[MCP_RESULT server="…" tool="…" status="ok|error|timeout|rejected|deduplicated|halted|format_error"]
 …result body…
 [/MCP_RESULT]
 ```
 
-Status semantics (the four are shared by the parser, the controller and the instructions —
+Status semantics (the statuses are shared by the parser, the controller and the instructions —
 `RESULT_STATUSES` in `shared/constants.js`):
 
 | Status | Meaning | What the AI should do |
 |---|---|---|
 | `ok` | the tool ran; data inside (images/audio/long text as attached files) | continue the task |
-| `error` | the call did not complete: a tool failure, a timeout (it may still be running), a wrong server/tool name, or a queue-budget expiry; the reason and the state are inside | retry only when the text says nothing ran; after a timeout check the effect first, or explain |
+| `error` | the call ran and failed, had a wrong server/tool name, or the queue budget expired; nothing ran in the last two cases | retry only when the text says nothing ran and repeating is safe; never retry a side effect automatically |
+| `timeout` | the call timed out: it may still be running or may have partially applied (the text says when nothing was run at all) | never resend the same call blindly; check the current state first |
 | `rejected` | the call reached the system but permission did not allow it to run: a *Never allow* server, a refusal in the *Always ask* dialog, or the permission revoked while it was running. The body says whether it may have started (revocation mid-flight) or nothing ran | tell the user; do not repeat it, and do not reach the same effect through another tool, unless asked |
+| `deduplicated` | the identical call was already answered inside the 15 s window (a `hold`): it was NOT run and no old result is replayed for a side effect. `repeat.action`, `repeat.retry_allowed: false` and `repeat.retry_after_ms` are inside | do not resend it before `retry_after_ms`; never treat it as an execution error |
+| `halted` | the runaway guard stopped it: a held call was resent, or `max` identical answers were reached (`halt`). Terminal for the turn (`repeat.requires_new_user_turn`) | do not resend it or an identical call; only a new user message reopens it |
 | `format_error` | the block could not be read and was NOT executed; the exact parse reason is inside. Readable calls in the same message may already have run | resend only the corrected block; never resend the calls that already ran |
 
 Contract rules, and where each is enforced:

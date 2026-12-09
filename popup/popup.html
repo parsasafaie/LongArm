@@ -153,6 +153,33 @@
           </label>
         </div>
 
+        <div class="sec">
+          <h2 class="sec-title">Log</h2>
+          <p class="sec-note">Every line the chat pages and the worker wrote (clicks, sends, errors), oldest first. The same lines are appended to <code>longarm.log</code> in the project root while the bridge runs. Kept until Chrome closes; download it and attach it to a bug report.</p>
+          <div class="sec-actions">
+            <span id="log-count" class="muted grow"></span>
+            <button type="button" id="clear-log" class="soft small"><span>Clear</span></button>
+            <button type="button" id="download-log" class="soft small"><i class="ico" data-ico="file"></i><span>Download log</span></button>
+          </div>
+        </div>
+
+        <div class="sec">
+          <h2 class="sec-title">Debug</h2>
+          <p class="sec-note">Record what the page does while you reproduce a problem: which messages exist, whether a chat is generating or hidden, and exactly where the extension's lines and dividers sit — plus an event every time one of them is added, removed or moved. Only structure is recorded (tags, classes, ids, state flags), never message text. Recording stops by itself after ten minutes; download the capture and attach it to a bug report.</p>
+          <label class="opt">
+            <span class="switch"><input type="checkbox" id="set-debugCapture"><span></span></span>
+            <span class="opt-txt">
+              <strong>Record page structure</strong>
+              <small>A general recording for any placement or cleanup bug — a line in the wrong spot, a message that stays hidden, a divider that jumps — with or without an answer streaming. Applies to the open chat tabs within a second; stops by itself after ten minutes.</small>
+            </span>
+          </label>
+          <div class="sec-actions">
+            <span id="capture-count" class="muted grow"></span>
+            <button type="button" id="clear-capture" class="soft small"><span>Clear</span></button>
+            <button type="button" id="download-capture" class="soft small"><i class="ico" data-ico="file"></i><span>Download capture</span></button>
+          </div>
+        </div>
+
         <p class="about"><span id="version-line"></span></p>
       </section>
     </main>

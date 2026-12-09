@@ -177,14 +177,18 @@ const invisible = (node) => {
 /** Runs the real pipeline on that text node, the way scan() would. */
 const hideAsScan = (node) => { const target = findTarget(markerOf(node)); if (target) applyHidden(target); return target; };
 /** The compact lines inserted right before a hidden message (a batch result has one per block, with its own
- *  detail between it and the next line). */
+ *  detail between it and the next line). A line and its detail live in one `data-wmb-line` box. */
 const chipsBefore = (node) => {
   const parent = node.parentNode;
   const lines = [];
   for (let at = (parent?.children.indexOf(node) ?? -1) - 1; at >= 0; at -= 1) {
     const sibling = parent.children[at];
     if (sibling.hasAttribute('data-wmb-chip')) lines.unshift(sibling);
-    else if (!sibling.hasAttribute('data-wmb-detail')) break;
+    else if (sibling.hasAttribute('data-wmb-line')) {
+      const chip = sibling.children.find((child) => child.hasAttribute?.('data-wmb-chip'));
+      if (!chip) break;
+      lines.unshift(chip);
+    } else if (!sibling.hasAttribute('data-wmb-detail')) break;
   }
   return lines;
 };
@@ -557,7 +561,8 @@ const RESULT = '[MCP_RESULT server="terminal" tool="run" status="ok"] 21:45 [/MC
   const [first, second] = chipsBefore(message);
   const firstBody = detailOf(first);
   const secondBody = detailOf(second);
-  assert.equal(firstBody.nextElementSibling, second, 'the first detail sits exactly between the two widgets');
+  assert.equal(firstBody.parentNode, first.parentNode, 'each line keeps its detail directly under its own chip');
+  assert.equal(firstBody.parentNode.nextElementSibling, second.parentNode, 'the second widget (and its detail) follows the first’s box');
   assert.ok(firstBody.textContent.includes('"run"') && firstBody.textContent.includes('"command"'), 'the first detail is the first request');
   assert.ok(secondBody.textContent.includes('terminal_info') && !secondBody.textContent.includes('"command"'), 'the second detail is the second request');
 
@@ -598,7 +603,7 @@ const RESULT = '[MCP_RESULT server="terminal" tool="run" status="ok"] 21:45 [/MC
     el('div', { class: 'font-claude-message' }, el('div', { class: 'code' }, el('pre', {}, el('code', {}, JSON_CALL)))));
   document.body = el('body', {}, chat);
   document.documentElement = document.body;
-  const count = () => chat.children.filter((node) => node.hasAttribute('data-wmb-chip')).length;
+  const count = () => chat.children.filter((node) => node.hasAttribute('data-wmb-chip') || node.hasAttribute('data-wmb-line')).length;
 
   context.WMB.hide.scan();
   detect(chat.children[1]);

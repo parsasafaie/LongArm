@@ -130,4 +130,20 @@ adapter.rescan();
 assert.equal(fired.length, 1, 'the extension’s own line/detail is not read as a call');
 
 unobserve();
+
+// Test 8: a chat whose URL carries ChatGPT's LOCAL draft id is still a "new chat": when the server assigns /c/<id>
+// the turn must stay armed — otherwise the first reply's list_tools call is indexed as history and never runs.
+assert.equal(adapter.isNewChatPath('/c/local-chatgpt%3Ac10dec1d-9e87-4066-8640-18f4006d48ec'), true, 'the local draft id is a new chat');
+assert.equal(adapter.isNewChatPath('/c/local-chatgpt:c10dec1d-9e87'), true, 'the decoded form too');
+assert.equal(adapter.isNewChatPath('/c/6b129b0a-8878-83eb-a776-5f029b157ac7'), false, 'a real chat is not a new chat');
+assert.equal(adapter.isNewChatPath('/'), true, 'the root is a new chat');
+assert.equal(adapter.isLocalDraftPath('/c/local-chatgpt%3A1483af9b-297b'), true, 'the local draft id is recognised');
+
+// Test 9: a chat adopted twice (send-time token → local draft id → server id) keeps the ORIGINAL identity
+// resolvable, or a request detected under the token would be refused once the final URL arrives.
+adapter.adoptConversation('token-x', '/c/local-chatgpt%3Aabc');
+adapter.adoptConversation('/c/local-chatgpt%3Aabc', '/c/server-id');
+assert.equal(adapter.conversationAlias.from, 'token-x', 'the alias still starts at the send-time identity');
+assert.equal(adapter.conversationAlias.to, '/c/server-id', 'and ends at the final URL');
+
 console.log('✔ test_chatgpt_observer: baseline indexing, execution, and duplicate suppression verification passed');

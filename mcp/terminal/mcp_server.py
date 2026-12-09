@@ -372,6 +372,8 @@ def tool_list() -> list:
                 },
                 "required": ["command"],
             },
+            # A command can do anything: an identical one is never replayed from a previous result.
+            "annotations": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": True},
         },
         {
             "name": "terminal_info",
@@ -380,6 +382,8 @@ def tool_list() -> list:
                 "limits. Call it first if you are not sure whether to write Windows or Linux/macOS commands."
             ),
             "inputSchema": {"type": "object", "properties": {}},
+            # Reads the configuration only: an identical call may be answered from the previous result.
+            "annotations": {"readOnlyHint": True, "idempotentHint": True, "destructiveHint": False, "openWorldHint": False},
         },
     ]
 

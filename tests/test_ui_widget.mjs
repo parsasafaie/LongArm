@@ -100,10 +100,13 @@ for (const file of ['constants.js', 'ui_widget.js']) {
 const { WMB } = context;
 
 const permissions = [];
+const sends = [];
 const widget = new WMB.Widget({
   onRefresh() {},
   onToggleBridge() {},
   onSetPermission: (id, permission) => permissions.push([id, permission]),
+  onSendInstruction: () => sends.push('instruction'),
+  onSendReminder: () => sends.push('reminder'),
 });
 
 const call = { server: 'terminal', name: 'run_command', arguments: { command: 'echo hi' } };
@@ -111,6 +114,33 @@ const overlay = () => widget.modalLayer.children[0];
 const dialog = () => overlay().children[0];
 const buttons = () => dialog().children.at(-1).children; // the last row holds Run / Always allow / Reject
 const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+// ───────────────────────── 0. The pill carries the two send buttons ─────────────────────────
+
+const pill = () => widget.root.children.at(-1);
+const pillActions = () => pill().children.filter((el) => el.classes?.has('pill-action'));
+assert.equal(pillActions().length, 2, 'the pill carries Instruction and Reminder');
+assert.match(pillActions()[0].textContent, /Instruction/, 'the first sends the rules');
+assert.match(pillActions()[1].textContent, /Reminder/, 'the second sends the short reminder');
+assert.equal(pillActions()[0].getAttribute('aria-label'), 'Send instruction', 'the action is named for a screen reader');
+assert.equal(pillActions()[1].getAttribute('aria-label'), 'Send reminder');
+pillActions()[0].fire('click');
+pillActions()[1].fire('click');
+assert.deepEqual(sends, ['instruction', 'reminder'], 'each button calls its own handler');
+
+// 0b. A page that swallows `click` in the capture phase (Claude and Gemini do, outside their app root) cannot
+//     leave the buttons dead: the action runs on pointerup, and the click of the same gesture adds nothing.
+const sent = sends.length;
+const pointer = { button: 0, pointerType: 'mouse' };
+pillActions()[0].fire('pointerup', pointer);
+assert.equal(sends.length, sent + 1, 'pointerup activates the button');
+pillActions()[0].fire('click');
+assert.equal(sends.length, sent + 1, 'the click that follows the same gesture does not send twice');
+const hasPanel = () => widget.root.children.some((el) => el.classes?.has('panel'));
+pill().children[0].fire('pointerup', pointer);
+assert.ok(hasPanel(), 'pointerup on the pill opens the panel');
+pill().children[0].fire('pointerup', pointer);
+assert.ok(!hasPanel(), 'and pointerup again closes it');
 
 // ───────────────────────── 1. Run approves ─────────────────────────
 

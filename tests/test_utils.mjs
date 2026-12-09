@@ -106,4 +106,14 @@ assert.equal(payload.result.stderr, '');
 assert.equal(payload.result.exit_code, 0);
 assert.equal(payload.cached, false);
 
+// 13) The log: the page ring is bounded, a line is bounded, and an unknown level is stored as info.
+WMB.logRing.length = 0;
+for (let i = 0; i < 320; i += 1) WMB.log('info', `line ${i}`);
+assert.equal(WMB.logRing.length, 300, 'the page ring keeps the last 300 lines');
+assert.equal(WMB.logRing.at(-1).msg, 'line 319', 'the newest line is the one at the end');
+assert.equal(WMB.log('info', 'x'.repeat(500)).lvl, 'info');
+assert.equal(WMB.logRing.at(-1).msg.length, 400, 'a line is bounded');
+assert.equal(WMB.log('nonsense', 'ok').lvl, 'info', 'an unknown level is stored as info');
+assert.equal(WMB.logRing.at(-1).msg, 'ok');
+
 console.log('✔ test_utils: all checks passed');

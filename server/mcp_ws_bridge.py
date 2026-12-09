@@ -29,7 +29,8 @@ extension.
 Control port / security
 -----------------------
 * Control port http://127.0.0.1:8099 (`/health`, `/servers`, `/reload`, `/restart`, `/shutdown`,
-  `/open-config`). The extension uses it to DETECT the registered servers by itself.
+  `/open-config`, `/log`). The extension uses it to DETECT the registered servers by itself and to append
+  the page/worker log to `<project>/longarm.log`.
 * Hot reload: saving servers.json starts/stops/restarts only the servers that changed.
 * If a bridge is already running, `--config` reloads it instead of failing with "port busy".
 * `--restart` restarts the bridge (stops the previous one gracefully and, if needed, frees the ports
@@ -43,12 +44,13 @@ Security
 * Rejects connections whose `Origin` is a web page (for example https://chatgpt.com) and any extension
   OTHER than the id pinned by manifest.json `key` (or `allowed_extension_ids` / `WMB_EXTENSION_IDS`).
   Clients without an Origin (local CLI) are accepted: they already have the user's OS rights.
-* The control port applies the same exact-id rule; /reload and /shutdown only accept POST.
+* The control port applies the same exact-id rule; every mutating path (/reload, /shutdown, /log) only accepts POST.
 """
 from __future__ import annotations
 
 import argparse
 import asyncio
+import datetime
 import json
 import logging
 import logging.handlers
@@ -58,6 +60,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 import urllib.request
 from dataclasses import dataclass, field
@@ -68,7 +71,7 @@ try:  # websockets >= 13
 except ImportError:  # websockets 12
     from websockets import serve as ws_serve  # type: ignore[assignment]
 
-VERSION = "0.2.1"
+VERSION = "0.3.0"
 DEFAULT_CONTROL_PORT = 8099
 log = logging.getLogger("mcp_ws_bridge")
 
@@ -102,6 +105,13 @@ STDIO_LIMIT = 32 * 1024 * 1024  # maximum size of a JSON-RPC message
 # id. Any OTHER Chrome extension used to pass the old `chrome-extension://` prefix check and could run tools.
 DEFAULT_EXTENSION_ID = "ilnjjdjoklladplnidbfmcjgalkmigjn"
 WIN = sys.platform == "win32"
+
+# The extension's own log sink: the page and worker lines behind the popup's "Download log" are ALSO appended
+# here, in the project root, so a bug report can simply point at <project>/longarm.log. Rotated at 2 MB; the
+# path is overridable for tests (WMB_LOG_FILE) so a test never writes into the project's real log.
+LOG_FILE = Path(os.environ.get("WMB_LOG_FILE") or (Path(__file__).resolve().parent.parent / "longarm.log"))
+LOG_MAX_BYTES = 2 * 1024 * 1024
+_LOG_LOCK = threading.Lock()
 
 
 def _clean_extension_id(value: object) -> str:
@@ -519,6 +529,43 @@ async def _http_reply(writer, status: int, payload: dict | None, origin: str | N
 _GUIDES: dict[Path, tuple[tuple[int, int], str]] = {}
 
 
+def _log_line(entry: object) -> str | None:
+    """One human-readable line from a page's log entry; None for a malformed one (never a crash, never a payload)."""
+    if not isinstance(entry, dict):
+        return None
+    try:
+        raw_t = entry.get("t")
+        when = (datetime.datetime.fromtimestamp(float(raw_t) / 1000, datetime.timezone.utc) if raw_t
+                else datetime.datetime.now(datetime.timezone.utc))
+    except (TypeError, ValueError, OverflowError):
+        when = datetime.datetime.now(datetime.timezone.utc)
+    level = entry.get("lvl") if entry.get("lvl") in ("debug", "info", "warn", "error") else "info"
+    msg = " ".join(str(entry.get("msg") or "").split())[:500]
+    url = str(entry.get("url") or "").strip()[:300]
+    stamp = when.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    return f"{stamp} [{level}]{(' ' + url) if url else ''} {msg}"
+
+
+def _append_log(lines: list[str]) -> int:
+    """Appends lines to LOG_FILE, rotated at LOG_MAX_BYTES. Never raises: logging must not break the bridge."""
+    if not lines:
+        return 0
+    try:
+        LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
+        with _LOG_LOCK:
+            try:
+                if LOG_FILE.exists() and LOG_FILE.stat().st_size > LOG_MAX_BYTES:
+                    LOG_FILE.replace(LOG_FILE.with_name(LOG_FILE.name + ".1"))
+            except OSError:
+                pass
+            with LOG_FILE.open("a", encoding="utf-8") as fh:
+                fh.write("\n".join(lines) + "\n")
+        return len(lines)
+    except OSError as err:
+        log.warning("could not write the log file %s: %s", LOG_FILE, err)
+        return 0
+
+
 def guide_text(cfg: ServerConfig) -> str | None:
     """The text of the server's guide.txt, re-read only when the file changed. None when there is none."""
     path = cfg.guide_path
@@ -579,8 +626,27 @@ async def _control_handler(reader, writer, sup: Supervisor, config_path: Path | 
             await _http_reply(writer, 200, {"ok": True, "version": VERSION, "pid": os.getpid(),
                                             "config": str(config_path) if config_path else None, "config_error": sup.config_error,
                                             "started_at": sup.started_at, "supervised": SUPERVISED, "servers": sup.snapshot()}, origin)
-        elif path in ("/reload", "/shutdown", "/restart", "/open-config") and method != "POST":
+        elif path in ("/reload", "/shutdown", "/restart", "/open-config", "/log", "/log/clear") and method != "POST":
             await _http_reply(writer, 405, {"ok": False, "error": "use POST"}, origin)
+        elif method == "POST" and path == "/log":
+            try:
+                size = int(headers.get("content-length") or 0)
+                raw = await asyncio.wait_for(reader.readexactly(min(max(size, 0), 1_000_000)), 5) if size > 0 else b"{}"
+                payload = json.loads(raw.decode("utf-8", "replace") or "{}")
+            except (ValueError, asyncio.IncompleteReadError, asyncio.TimeoutError):
+                await _http_reply(writer, 400, {"ok": False, "error": "bad log payload"}, origin)
+                return
+            entries = payload.get("entries") if isinstance(payload, dict) else None
+            lines = [line for line in (_log_line(entry) for entry in (entries or [])[:500]) if line]
+            await _http_reply(writer, 200, {"ok": True, "written": _append_log(lines), "path": str(LOG_FILE)}, origin)
+        elif method == "POST" and path == "/log/clear":
+            try:
+                LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
+                LOG_FILE.write_text("", encoding="utf-8")
+                cleared = True
+            except OSError:
+                cleared = False
+            await _http_reply(writer, 200 if cleared else 500, {"ok": cleared, "path": str(LOG_FILE)}, origin)
         elif method == "POST" and path == "/reload":
             if not config_path:
                 await _http_reply(writer, 400, {"ok": False, "error": "no servers.json"}, origin)
@@ -705,7 +771,7 @@ async def run(configs: list[ServerConfig], control_port: int = 0, config_path: P
     if control_port:
         try:
             control = await asyncio.start_server(lambda r, w: _control_handler(r, w, sup, config_path), "127.0.0.1", control_port)
-            log.info("Control at http://127.0.0.1:%d  (/health /servers /reload /shutdown)", control_port)
+            log.info("Control at http://127.0.0.1:%d  (/health /servers /reload /shutdown /log)", control_port)
         except OSError as err:
             log.error("Control port %d is not available: %s (the extension will not be able to detect servers)", control_port, err)
     if config_path:

@@ -52,7 +52,10 @@ assert.ok(!/maxChars = \d/.test(utils), 'no hardcoded result cap is left in util
 assert.ok(utils.includes('WMB.defaults.settings.maxResultChars'), 'utils.js takes the result cap from the constants');
 const core = readFileSync(new URL('../content_scripts/core_bridge.js', import.meta.url), 'utf8');
 assert.ok(!/(TOOL_TIMEOUT_MS|DELIVER_TIMEOUT_MS|HEARTBEAT_MS|REPEAT_WINDOW_MS|MAX_REPEATS) = \d/.test(core), 'no hardcoded timeout or window is left in core_bridge.js');
-assert.ok(core.includes('WMB.defaults.timeouts') && core.includes('WMB.defaults.repeat'), 'core_bridge.js takes both from the constants');
+const registrySource = readFileSync(new URL('../content_scripts/call_registry.js', import.meta.url), 'utf8');
+assert.ok(core.includes('WMB.defaults.timeouts'), 'core_bridge.js takes the controller timeouts from the constants');
+assert.ok(registrySource.includes('WMB.defaults.repeat'), 'call_registry.js takes the repeat window from the constants');
+assert.ok(!/windowMs = \d/.test(registrySource), 'no hardcoded repeat window is left in call_registry.js');
 assert.ok(!/maxResultChars: 12000/.test(core), 'no hardcoded settings default is left in core_bridge.js');
 
 console.log('✔ test_constants: all checks passed');

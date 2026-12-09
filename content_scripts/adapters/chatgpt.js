@@ -19,8 +19,13 @@
   'use strict';
   const WMB = globalThis.WMB;
 
-  /** The user's own turns — ONE source, shared by this adapter and by hide.js (which reads selectors.userMessages). */
-  const USER_SEL = '[data-message-author-role="user"], [data-turn="user"], [data-testid="user-message"]';
+  /**
+   * The user's own turns — ONE source, shared by this adapter and by hide.js (which reads selectors.userMessages).
+   * `data-wmb-cgpt-role` is the marker `prime()` puts on a message block of the CURRENT renderer; the older
+   * attributes stay as fallbacks for the renderer that had them.
+   */
+  const USER_SEL = '[data-wmb-cgpt-role="user"], [data-message-author-role="user"], [data-turn="user"],'
+    + ' [data-testid="user-message"], [class~="group/user-message"]';
 
   const CACHE_MS = 300;
   const BASELINE_MS = 2500;   // initial window to index existing calls on load/navigation
@@ -105,15 +110,23 @@
             'button[aria-label*="Enviar" i]',
             'form button[type="submit"]',
           ],
-          // ALL of them that return elements are used (not just the first).
+          // ALL of them that return elements are used (not just the first). The current renderer marks each
+          // message block in `prime()` (its role lives only in a screen-reader heading); older markup follows.
           assistantMessages: [
+            '[data-wmb-cgpt-role="assistant"]',
             '[data-message-author-role="assistant"]',
             'article[data-turn="assistant"]',
             '[data-turn="assistant"]',
             'div.agent-turn',
           ],
           // The user's own turns: hide.js reads this list so the two can never drift apart.
-          userMessages: USER_SEL.split(', '),
+          userMessages: [
+            '[data-wmb-cgpt-role="user"]',
+            '[class~="group/user-message"]',
+            '[data-message-author-role="user"]',
+            '[data-turn="user"]',
+            '[data-testid="user-message"]',
+          ],
           // Only the "stop generating" button (not the dictation one).
           stopButton: [
             'button[data-testid="stop-button"]',
@@ -136,13 +149,57 @@
       this.baselineUntil = 0;
     }
 
+    /**
+     * The current ChatGPT renderer carries the role of a message ONLY in a screen-reader heading ("You said:" /
+     * "ChatGPT said:") inside a hashed-class block; there is no `data-message-author-role` and no testid. So the
+     * adapter marks each message block with `data-wmb-cgpt-role`, which is what the selectors (and hide.js) use.
+     * A block is the highest ancestor that still holds ONE role heading — its parent holds both messages of the
+     * exchange, so the mark never covers the answer next to a user message. Idempotent and cheap; hide.js calls
+     * it before every pass, and the adapter before it queries its own messages.
+     */
+    prime() {
+      if (typeof document === 'undefined') return;
+      const HEADING = 'h1.sr-only, h2.sr-only, h3.sr-only, h4.sr-only, h5.sr-only, h6.sr-only';
+      const roleOf = (heading) => {
+        const text = (heading.textContent || '').trim();
+        if (/^ChatGPT said\b/i.test(text)) return 'assistant';
+        if (/^You said\b/i.test(text)) return 'user';
+        return null;
+      };
+      const headingsIn = (root) => {
+        let count = 0;
+        for (const heading of root.querySelectorAll?.(HEADING) ?? []) if (roleOf(heading)) count += 1;
+        return count;
+      };
+      for (const heading of document.querySelectorAll(HEADING)) {
+        const role = roleOf(heading);
+        if (!role) continue;
+        let block = heading;
+        while (block.parentElement && block.parentElement !== document.body && block.parentElement !== document.documentElement) {
+          if (headingsIn(block.parentElement) > 1) break; // the parent is the exchange, not this message
+          block = block.parentElement;
+        }
+        if (block.nodeType === 1 && block.getAttribute('data-wmb-cgpt-role') !== role) block.setAttribute('data-wmb-cgpt-role', role);
+      }
+    }
+
+    getAssistantMessages() { this.prime(); return super.getAssistantMessages(); }
+    getUserMessages() { this.prime(); return super.getUserMessages(); }
+
     /** Which conversation the page shows: the id of the URL, or the root path while the chat has none yet. */
     conversationKey() {
       const match = typeof location !== 'undefined' && (location.pathname.match(/\/c\/([^/?#]+)/) || [])[1];
       return match ? `/c/${match}` : (typeof location !== 'undefined' ? location.pathname : '/');
     }
 
+    /** A chat with no server id yet carries a LOCAL draft id in the URL: `/c/local-chatgpt%3A<uuid>`. It is the
+     *  same conversation before and after the server assigns `/c/<id>` — never a navigation. */
+    isLocalDraftPath(path) {
+      return /\/c\/local-chatgpt(?:%3A|:)/i.test(String(path ?? ''));
+    }
+
     isNewChatPath(path) {
+      if (this.isLocalDraftPath(path)) return true;
       return !/\/c\/[^/?#]+/.test(String(path ?? ''));
     }
 
@@ -301,7 +358,21 @@
           // number of MESSAGES, never the number of call blocks: a first reply with 3+ calls used to be taken
           // for a real navigation and all its results were lost.
           const connected = Boolean(this.liveThreadEl && typeof document !== 'undefined' && document.contains(this.liveThreadEl));
-          const sameThread = connected || this.sameLiveThread(assistantMessages);
+          // The URL moved from ChatGPT's LOCAL draft id (`/c/local-chatgpt%3A…`) to the server one. The reply is
+          // still streaming and the user turn is the same one: that is the commit, not a navigation. Checking
+          // only the assistant signature failed here — a streaming reply's text changes between two scans.
+          // A local draft id belongs to THIS client session and this very chat, so either side matching it is
+          // enough: that also covers the first assignment (`/` → `/c/local-chatgpt%3A…`) made right after the
+          // send, when there is no message to compare yet.
+          const localDraft = this.isLocalDraftPath(previous) || this.isLocalDraftPath(nowConv);
+          const sameUser = (() => {
+            if (this.liveUserSig == null) return false;
+            try {
+              const users = this.getUserMessages();
+              return users.length > 0 && WMB.hash(users[users.length - 1].textContent || '') === this.liveUserSig;
+            } catch { return false; }
+          })();
+          const sameThread = connected || this.sameLiveThread(assistantMessages) || sameUser || localDraft;
           if (this.turnStartedAt && this.isNewChatPath(previous) && this.#knownTurns() <= 2 && sameThread) {
             const from = this.newChatToken && this.isNewChatPath(previous) ? this.newChatToken : previous;
             this.adoptConversation(from, nowConv);
@@ -408,11 +479,16 @@
             }
             let fireId = id;
             if (done.has(id) && !pending) {
-              // Call identical to one already run: it is only a real repeat (the AI awaits a reply again) if it replied after
-              // receiving the result; otherwise it is a page repaint.
+              // Call identical to one already run: it is only a real repeat (the AI awaits a reply again) if a
+              // user TURN began after the one that carried it; otherwise it is a page repaint. The turn token
+              // (not the delivery count) is the cycle boundary: a delivered result must not make the same
+              // block look new again — that is the loop that re-sent halted results.
               if (baseline || streaming || n !== 0 || !this.genSinceDelivery) return;
-              fireId = `${id}~r${this.deliveries}`;
+              // Turn + ordinary deliveries: a failed call may be retried once per delivered result, but a
+              // HALTED answer does not count (see base_adapter.sendMessage) and a new user turn is a new token.
+              fireId = `${id}~t${this.turnStartedAt}~r${this.deliveries}`;
               if (done.has(fireId)) return;
+              say(`re-detected an already answered call (turn ${this.turnStartedAt}, delivery #${this.deliveries}): the repeat guard decides.`);
               present.add(fireId);
             }
             // ANY id fired in this page load is resumed: a re-render in the same page must never re-run a
@@ -426,7 +502,9 @@
           // In baseline it is only memorised for THIS page load: nothing is persisted, so a restored chat can
           // never look like a pending request on the next load.
           if (fire && !baseline) {
-            ids.forEach((fireId) => { if (!fireId.includes('~r')) this.rememberExecuted(fireId); });
+            // Only the base id is persisted: a repeat id belongs to ONE turn (the report shows why a
+            // delivery-counted id is unsafe — it made a blocked call look new after every delivery).
+            ids.forEach((fireId) => { if (!fireId.includes('~')) this.rememberExecuted(fireId); });
             // Collected, not fired here: all blocks of this reply travel in ONE detection, so the controller runs
             // them sequentially and writes ONE message with every result (it used to send only the last block).
             batchCalls.push(...calls);

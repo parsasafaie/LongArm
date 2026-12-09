@@ -195,8 +195,12 @@ const scan = async (page, rounds = 6) => {
   await scan(page, 8);
   assert.deepEqual(page.ran, ['dir'], 'an identical call twice in one message runs once');
   assert.equal(page.sent.length, 1, 'one message for the batch');
-  // the second block is served from the repeat registry, marked cached
-  assert.ok((page.sent[0].match(/"cached": true/) ?? []).length >= 1, 'the duplicate is answered from the previous result');
+  // run_command has side effects: the duplicate must NOT be handed the old result as if it had run, and
+  // must NOT run either — it is held with the reason, the original request and the retry time.
+  assert.ok(page.sent[0].includes('"cached": false'), 'the duplicate is not served from a stale result');
+  assert.ok(page.sent[0].includes('"reason": "side_effect"'), 'the side-effecting duplicate is held by policy');
+  assert.ok(/"retry_after_ms": \d+/.test(page.sent[0]), 'and the answer says when it may run again');
+  assert.ok(/NOT run/.test(page.sent[0]), 'the duplicate is told nothing was run');
 
   const reload = await load(storage);
   await settle(3000);

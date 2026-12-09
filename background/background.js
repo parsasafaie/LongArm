@@ -101,15 +101,20 @@ const safePort = (value, fallback) => {
   return Number.isInteger(n) && n >= 1 && n <= 65535 ? n : fallback;
 };
 
-async function bridgeFetch(path, { method = 'GET', timeout = 1500 } = {}) {
+async function bridgeFetch(path, { method = 'GET', timeout = 1500, body = null } = {}) {
   const { settings } = await loadState();
   const ctl = new AbortController();
   const timer = setTimeout(() => ctl.abort(), timeout);
   try {
-    const res = await fetch(`http://127.0.0.1:${safePort(settings.controlPort, 8099)}${path}`, { method, cache: 'no-store', signal: ctl.signal });
-    let body = null;
-    try { body = await res.json(); } catch { /* response with no body */ }
-    return { status: res.status, body };
+    const res = await fetch(`http://127.0.0.1:${safePort(settings.controlPort, 8099)}${path}`, {
+      method,
+      cache: 'no-store',
+      signal: ctl.signal,
+      ...(body == null ? {} : { headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
+    });
+    let answer = null;
+    try { answer = await res.json(); } catch { /* response with no body */ }
+    return { status: res.status, body: answer };
   } finally { clearTimeout(timer); }
 }
 
@@ -118,6 +123,7 @@ function probeBridge(force = false) {
   if (!force && Date.now() - lastProbe < 2500) return Promise.resolve(bridge);
   if (probing) return probing;
   probing = (async () => {
+    const wasOnline = bridge.online;
     try {
       const { status, body } = await bridgeFetch('/servers');
       if (status !== 200 || !body?.ok) throw new Error('Unexpected response from the bridge.');
@@ -126,6 +132,7 @@ function probeBridge(force = false) {
         configError: body.config_error ?? null, supervised: Boolean(body.supervised), startedAt: body.started_at ?? null,
         servers: Array.isArray(body.servers) ? body.servers : [], error: null,
       });
+      if (!wasOnline) logSelf('info', `bridge online (v${bridge.version ?? '?'})`);
       if (body.config && body.config !== storedConfig) {
         storedConfig = body.config;
         chrome.storage.local.set({ [KEYS.bridge]: { config: body.config } }).catch(() => {});
@@ -135,6 +142,7 @@ function probeBridge(force = false) {
         checked: true, online: false, pid: null, configError: null, servers: [],
         error: err?.name === 'AbortError' ? 'no response' : (err?.message ?? 'no connection'),
       });
+      if (wasOnline) logSelf('warn', `bridge offline: ${bridge.error}`);
     }
     await probeLauncher();
     lastProbe = Date.now();
@@ -306,6 +314,9 @@ async function getActiveTools() {
         name: t.name,
         description: t.description ?? '',
         inputSchema: t.inputSchema ?? { type: 'object', properties: {} },
+        // The MCP tool annotations, when the server declares them: `readOnlyHint` is what lets the controller
+        // replay an identical call from the previous result instead of holding it (see call_registry.js).
+        annotations: t.annotations && typeof t.annotations === 'object' ? t.annotations : null,
       });
     }
   }
@@ -557,6 +568,118 @@ async function reinjectContentScripts() {
     }
   }
 }
+// ───────────── The persistent log ─────────────
+// Content scripts append lines here and the popup downloads the whole log as a text file. session storage: the
+// lines survive the worker being suspended, and they are gone when Chrome closes — a log that outlived the
+// browser would be a file the user did not ask to keep.
+const LOG_KEY = 'wmb_logs';
+const LOG_LIMIT = 5000;
+let logCache = null;
+let logWrites = Promise.resolve();
+
+async function readLogs() {
+  if (logCache) return logCache;
+  try { logCache = (await chrome.storage.session.get(LOG_KEY))[LOG_KEY] ?? []; } catch { logCache = []; }
+  return logCache;
+}
+
+/** Appends one page's batch. The response waits for the write, so a worker suspended right after loses nothing. */
+function appendLogs(entries, sender) {
+  if (!Array.isArray(entries) || !entries.length) return Promise.resolve({ ok: true });
+  const where = {
+    tab: sender?.tab?.id ?? null,
+    url: String(sender?.tab?.url ?? sender?.url ?? '').slice(0, 300),
+  };
+  const clean = entries.slice(0, 200).map((entry) => ({
+    t: Number(entry?.t) || Date.now(),
+    lvl: entry?.lvl === 'error' || entry?.lvl === 'warn' || entry?.lvl === 'debug' ? entry.lvl : 'info',
+    msg: String(entry?.msg ?? '').slice(0, 500),
+    tab: where.tab,
+    url: String(entry?.url ?? where.url ?? '').slice(0, 300),
+  }));
+  logWrites = logWrites.then(async () => {
+    const all = await readLogs();
+    all.push(...clean);
+    if (all.length > LOG_LIMIT) all.splice(0, all.length - LOG_LIMIT);
+    try { await chrome.storage.session.set({ [LOG_KEY]: all }); } catch { /* storage unavailable: the line is lost, never the page */ }
+  });
+  for (const entry of clean) fileLog.push(entry);
+  if (fileLog.length > FILE_LOG_LIMIT) fileLog.splice(0, fileLog.length - FILE_LOG_LIMIT);
+  flushFileLog();
+  return logWrites.then(() => ({ ok: true }));
+}
+
+// ───────────── The page-structure capture (debug aid) ─────────────
+// The recorder samples turns, streaming flags and the placement of the extension's own nodes while the user
+// reproduces a bug. Those samples are bigger than a log line, so they live apart from the log: same session
+// storage, a smaller ring, and one guard per entry so a pathological scene can never fill the quota.
+const CAPTURE_KEY = 'wmb_capture';
+const CAPTURE_LIMIT = 1200;
+const CAPTURE_EVENT_BYTES = 6000;
+let captureCache = null;
+let captureWrites = Promise.resolve();
+
+async function readCapture() {
+  if (captureCache) return captureCache;
+  try { captureCache = (await chrome.storage.session.get(CAPTURE_KEY))[CAPTURE_KEY] ?? []; } catch { captureCache = []; }
+  return captureCache;
+}
+
+function appendCapture(events, sender) {
+  if (!Array.isArray(events) || !events.length) return Promise.resolve({ ok: true });
+  const where = { tab: sender?.tab?.id ?? null, url: String(sender?.tab?.url ?? '').slice(0, 300) };
+  const clean = [];
+  for (const event of events.slice(0, 200)) {
+    const entry = {
+      t: Number(event?.t) || Date.now(),
+      kind: String(event?.kind ?? 'event').slice(0, 20),
+      what: event?.what ? String(event.what).slice(0, 40) : undefined,
+      scene: event?.scene,
+      at: event?.at,
+      parent: event?.parent,
+      tab: where.tab,
+      url: String(event?.url ?? where.url ?? '').slice(0, 300),
+    };
+    let text = '';
+    try { text = JSON.stringify(entry); } catch { text = ''; }
+    if (!text || text.length > CAPTURE_EVENT_BYTES) { clean.push({ t: entry.t, kind: 'event', what: 'oversize-skipped', size: text.length, tab: where.tab, url: where.url }); continue; }
+    clean.push(entry);
+  }
+  captureWrites = captureWrites.then(async () => {
+    const all = await readCapture();
+    all.push(...clean);
+    if (all.length > CAPTURE_LIMIT) all.splice(0, all.length - CAPTURE_LIMIT);
+    try { await chrome.storage.session.set({ [CAPTURE_KEY]: all }); } catch { /* quota: the oldest half is dropped so the newest story survives */
+      try { await chrome.storage.session.set({ [CAPTURE_KEY]: all.slice(-Math.floor(CAPTURE_LIMIT / 2)) }); } catch { /* give up quietly */ }
+    }
+  });
+  return captureWrites.then(() => ({ ok: true }));
+}
+
+// ───────────── The file sink ─────────────
+// The same lines are appended to `<project>/longarm.log` by the bridge (POST /log on the control port). The
+// bridge may be off or restarting when a line is written: entries wait here and the keepalive alarm retries, so
+// a restart does not lose them; the session copy above stays the fallback the popup downloads.
+const fileLog = [];
+const FILE_LOG_LIMIT = 2000;
+let fileFlushing = false;
+
+async function flushFileLog() {
+  if (fileFlushing || !fileLog.length) return;
+  fileFlushing = true;
+  try {
+    const batch = fileLog.slice(0, 200);
+    const { status } = await bridgeFetch('/log', { method: 'POST', body: { entries: batch }, timeout: 1200 });
+    if (status === 200) fileLog.splice(0, batch.length);
+  } catch { /* the bridge is off: the lines wait for the next flush */ }
+  finally { fileFlushing = false; }
+}
+
+/** A line the worker itself writes (never a payload: the file is meant to travel with a bug report). */
+function logSelf(level, message) {
+  appendLogs([{ t: Date.now(), lvl: level, msg: String(message ?? ''), url: 'background' }], null);
+}
+
 async function handleMessage(msg, sender) {
   // hasOwn and not a plain lookup: `mutations` is an object literal, so `msg.type` of "constructor" /
   // "toString" / "valueOf" would resolve a prototype function, call it, and answer the raw message back
@@ -565,6 +688,20 @@ async function handleMessage(msg, sender) {
   if (handler) return handler(msg);
   switch (msg.type) {
     case 'SLEEP': await sleep(msg.ms); return { ok: true };
+    case 'LOG_APPEND': return appendLogs(msg.entries, sender);
+    case 'CAPTURE_APPEND': return appendCapture(msg.events, sender);
+    case 'GET_CAPTURE': return { ok: true, entries: await readCapture() };
+    case 'CLEAR_CAPTURE':
+      captureCache = [];
+      try { await chrome.storage.session.remove(CAPTURE_KEY); } catch { /* already gone */ }
+      return { ok: true };
+    case 'GET_LOG': return { ok: true, entries: await readLogs() };
+    case 'CLEAR_LOG':
+      logCache = [];
+      fileLog.length = 0;
+      try { await chrome.storage.session.remove(LOG_KEY); } catch { /* already gone */ }
+      try { await bridgeFetch('/log/clear', { method: 'POST', timeout: 1200 }); } catch { /* bridge off: nothing to clear there either */ }
+      return { ok: true };
     case 'FOCUS_TAB': return focusTab(sender);
     case 'RESTORE_FOCUS': return restoreFocus(msg);
     case 'GET_STATE': return getSnapshot();
@@ -603,7 +740,10 @@ async function handleMessage(msg, sender) {
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   handleMessage(msg, sender)
     .then(sendResponse)
-    .catch((err) => sendResponse({ ok: false, error: err?.message ?? String(err) }));
+    .catch((err) => {
+      logSelf('error', `message ${msg?.type} failed: ${err?.message ?? String(err)}`);
+      sendResponse({ ok: false, error: err?.message ?? String(err) });
+    });
   return true; // async response
 });
 
@@ -629,7 +769,7 @@ chrome.runtime.onInstalled.addListener(async (details) => {
 // for a safety net, so the 116 support stands.
 chrome.alarms.create('wmb-keepalive', { periodInMinutes: 0.5 });
 chrome.alarms.onAlarm.addListener((alarm) => {
-  if (alarm.name === 'wmb-keepalive') { reconcile().catch(() => {}); discoverServers().catch(() => {}); }
+  if (alarm.name === 'wmb-keepalive') { reconcile().catch(() => {}); discoverServers().catch(() => {}); flushFileLog().catch(() => {}); }
 });
 
 reconcile().then(() => discoverServers(true)).catch((err) => console.error('[LongArm] reconcile', err));
