@@ -842,8 +842,9 @@ function claudeTurn(w, role, key, html, label = '') {
 // 33. Gemini renders the sent prompt optimistically, before the committed `user-query` exists. The notice must
 //     never climb to the virtual scroller (its text starts with the prompt): that hid the whole conversation.
 {
-  const INSTRUCTION = 'LongArm: this chat has real tools on the user\'s computer. You plan; the LongArm extension '
-    + 'executes one call at a time. Never claim you cannot run tools; never invent a result.';
+  const INSTRUCTION = 'LongArm: this chat has tools exposed through a user-installed extension. The extension runs each call '
+    + 'outside the conversation and returns the result as a new message. The tools are not native function calls: LongArm '
+    + 'uses a JSON-based messaging protocol to communicate with tools exposed by the installed extension.';
   const page = (scrollInner) => `<!doctype html><html><body><main id="main-content"><div id="chat-history" class="chat-history-scroll-container lm">`
     + '<infinite-scroller class="chat-history enable-lm-fast-follows">' + scrollInner + '</infinite-scroller></div></main></body></html>';
   const dom = new JSDOM(page(`<div class="optimistic"><div class="prompt">${INSTRUCTION}</div></div>`),

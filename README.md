@@ -202,7 +202,7 @@ npm test              # the whole suite: JS checks + parser/protocol/hide/backgr
 npm run check         # the quick gate: every JS file parses, manifest/version/icon consistency
 npm run instructions  # regenerate instructions/instructions.txt from content_scripts/prompt_builder.js
 npm run constants     # regenerate content_scripts/constants.js from shared/constants.js
-npm run release       # bump the version in its three extension-side homes, regenerate, check (or: node scripts/release.mjs patch)
+npm run release       # bump the version in its three extension-side homes, regenerate, check (or: node scripts/release.mjs patch); bump server/mcp_ws_bridge.py and SECURITY.md by hand
 npm run pack          # dist/longarm/ + dist/longarm.zip (Chrome/Edge/Brave)
 python3 scripts/build.py chrome  # the same package without Node (Python's own zipfile)
 python3 scripts/make_icons.py    # regenerate icons/ from assets/logo.png (needs Pillow, a dev-only dependency)

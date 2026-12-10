@@ -277,7 +277,9 @@ placeholder from the instructions is ignored, without an answer).
 Display-only cleanup, on by default. It recognises the three kinds of text the bridge puts on a page:
 `[MCP_RESULT …]` messages (the whole protocol), the AI's pure `mcp_call` replies, and the two protocol
 texts the panel sends on a user click (Instructions / Reminder — recognised by a stable phrase from each,
-so ordinary prose that merely starts with «LongArm:» is never touched). Nothing is deleted from the DOM;
+so ordinary prose that merely starts with «LongArm:» is never touched). Those phrases live in `NOTICES`
+in `hide.js`: when `instructionsText()` or `reminderText()` changes its opening or its stable phrase,
+update `NOTICES` and the hide tests in the same change. Nothing is deleted from the DOM;
 turning the option off restores everything byte for byte. Detection is selector-free (XPath over text
 nodes) so a site redesign cannot break it. A DOM change that could carry that text is examined at once, in
 the observer's own microtask (a result is hidden before the page paints); the whole-document XPath runs
@@ -695,18 +697,20 @@ Every release gets an entry written with the template below. The notes themselve
 
 1. **Semver**: MAJOR = protocol or storage break (the AI's call frame, `wmb_*` keys, registry keys),
    MINOR = user-visible feature, PATCH = fix. Keep `0.x` while the protocol is young.
-2. **Bump the version in four places** — `manifest.json`, `package.json`,
-   `WMB.VERSION` in `content_scripts/utils.js` and `VERSION` in `server/mcp_ws_bridge.py` (the
-   bridge's `/health` answer and the popup's server card). `npm run release` bumps the first three,
-   regenerates the generated files and runs the checks; `npm run check` fails if those three
-   disagree, so bump the bridge's own `VERSION` in the same change.
+2. **Bump the version in five places** — `manifest.json`, `package.json`,
+   `WMB.VERSION` in `content_scripts/utils.js`, `VERSION` in `server/mcp_ws_bridge.py` (the
+   bridge's `/health` answer and the popup's server card) and the supported-versions row in
+   `SECURITY.md`. `npm run release` bumps the first three, regenerates the generated files and
+   runs the checks; `npm run check` fails if those three disagree, so bump the bridge's own
+   `VERSION` and the `SECURITY.md` row in the same change.
 3. **Regenerate before releasing** if a source changed (the commands are in the README's Development
    section) — the tests fail on stale files.
 4. **User terms only** in Added/Changed/Fixed ("the welcome page now matches your operating
    system", not "refactored personalize()"). Implementation belongs in this file, not the notes.
-5. **Protocol-visible strings** (`[MCP_RESULT …]`, the notes the AI reads, `instructions.txt`) are
-   part of the contract: any change to them is at least a MINOR bump and must be listed under
-   Changed.
+5. **Protocol-visible contracts** (`[MCP_RESULT …]` format, status names and semantics, the
+   `mcp_call` frame, and the behaviour described in `instructions.txt`) are part of the API: a
+   change in meaning or format is at least a MINOR bump and must be listed under Changed.
+   Wording-only edits that keep the same contract are PATCH.
 6. **Upgrade notes are mandatory** when the rename of a service, a storage key or an identifier
    requires the user to reinstall/reload something — say exactly what to do.
 7. One entry per release, never edited after publishing (fix forward in the next one).

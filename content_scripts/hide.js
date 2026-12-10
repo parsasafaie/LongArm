@@ -173,8 +173,8 @@
    * Each needs its own stable phrase — a message that merely starts with «LongArm:» is never swallowed.
    */
   const NOTICES = [
-    { start: /^LongArm\s+reminder\s*:/i, need: /never say you cannot access tools/i, label: 'sent reminder' },
-    { start: /^LongArm\s*:\s*this chat has real tools/i, need: /never claim you cannot run tools/i, label: 'sent instructions' },
+    { start: /^LongArm\s+reminder\s*:/i, need: /user-installed extension/i, label: 'sent reminder' },
+    { start: /^LongArm\s*:\s*this chat has tools exposed/i, need: /JSON-based messaging protocol/i, label: 'sent instructions' },
   ];
   /** Some pages put a tiny label in front of the user's own text ("You said "): only that over is tolerated. */
   const NOTICE_LEAD = 32;

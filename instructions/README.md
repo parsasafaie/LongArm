@@ -16,6 +16,11 @@ keeps instructions for the model — a Project, a custom GPT, or a Gemini Skill 
   results come back in call order, one block per call;
 - a wrong server or tool name is answered with the valid list, so the AI recovers on its own.
 
+**Reading the text.** It describes a protocol, not a hidden instruction set: who runs a call, that
+approval happens in the extension's dialog, and that result markers come from the extension. Keep it
+descriptive when editing — no commands to suppress refusals, conceal protocol details, or bypass
+approval.
+
 Where a chat cannot carry instructions, or the AI has forgotten them, the floating panel's **Instruction**
 button types this text into the current chat; **Reminder** sends a short nudge that the tools are
 available. Both happen only when you press them.
